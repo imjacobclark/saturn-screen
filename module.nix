@@ -19,6 +19,10 @@ in {
   config = lib.mkIf cfg.enable {
     boot.kernelModules = [ "cdc_acm" ];
     users.groups.saturn-screen = { };
+    users.users.saturn-screen = {
+      isSystemUser = true;
+      group = "saturn-screen";
+    };
     services.udev.extraRules = ''
       SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="5722", ATTRS{serial}=="USB35INCHIPSV2", GROUP="saturn-screen", MODE="0660", SYMLINK+="saturn-screen", ENV{ID_MM_DEVICE_IGNORE}="1"
     '';
@@ -29,8 +33,8 @@ in {
       wants = [ "network-online.target" ];
       serviceConfig = {
         ExecStart = "${package}/bin/saturn-screen --device /dev/saturn-screen --brightness ${toString cfg.brightness}${lib.optionalString cfg.reverse " --reverse"}";
-        DynamicUser = true;
-        SupplementaryGroups = [ "saturn-screen" ];
+        User = "saturn-screen";
+        Group = "saturn-screen";
         Restart = "always";
         RestartSec = 5;
         NoNewPrivileges = true;

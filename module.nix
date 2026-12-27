@@ -32,6 +32,7 @@ in {
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       serviceConfig = {
+        ExecStartPre = "+${pkgs.systemd}/bin/udevadm trigger --action=change --settle /dev/serial/by-id/usb-Turing_UsbMonitor_USB35INCHIPSV2-if00";
         ExecStart = "${package}/bin/saturn-screen --device /dev/saturn-screen --brightness ${toString cfg.brightness}${lib.optionalString cfg.reverse " --reverse"}";
         User = "saturn-screen";
         Group = "saturn-screen";

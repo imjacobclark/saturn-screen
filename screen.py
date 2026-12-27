@@ -130,13 +130,19 @@ def run(args):
     stale = False
     with serial.Serial(args.device, 115200, timeout=2, write_timeout=10,
                        rtscts=True, exclusive=True) as port:
+        time.sleep(1)
         port.reset_input_buffer()
         port.write(bytes([69]) * 6)
         response = port.read(6)
-        if response != bytes([1]) * 6:
+        if not response:
+            logging.warning("No HELLO reply; using the known 3.5-inch revision A protocol")
+        elif response != bytes([1]) * 6:
             raise RuntimeError(f"Unexpected USB monitor identification: {response.hex()}")
+        port.reset_input_buffer()
         port.write(packet(109))
         port.write(packet(110, round(255 * (1 - args.brightness / 100))))
+        port.write(packet(121) + struct.pack(">BHH", 100, HEIGHT, WIDTH) + bytes(5))
+        port.write(packet(102))
         orientation = 103 if args.reverse else 102
         port.write(packet(121) + struct.pack(">BHH", orientation, WIDTH, HEIGHT) + bytes(5))
         while True:
@@ -154,10 +160,12 @@ def run(args):
             for offset in range(0, len(pixels), WIDTH * 8):
                 port.write(pixels[offset:offset + WIDTH * 8])
             port.flush()
+            logging.info("Sent %dx%d frame for %s", WIDTH, HEIGHT, now.strftime("%H:%M"))
             time.sleep(max(0.1, 60 - datetime.now(LONDON).second))
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="/dev/saturn-screen")
     parser.add_argument("--brightness", type=int, choices=range(101), default=75)

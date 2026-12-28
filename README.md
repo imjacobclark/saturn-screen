@@ -1,14 +1,17 @@
 # Saturn Screen
 
-A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between its enabled pages (eight by default):
+A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between its enabled pages (eleven by default):
 
 - **Clock**: time, date, and weather.
 - **System**: CPU and memory use, CPU package temperature, and Tesla P100 temperature.
+- **Hardware**: kernel-visible sensor temperatures, fan speeds and drive models. SMART health needs privileges the service deliberately lacks, so it is intentionally absent.
 - **ZFS**: health, used space and free space for up to four pools.
+- **Network**: internet and DNS latency in milliseconds with reachable words, plus interface states and addresses.
+- **Configuration**: days since activation, and whether boot matches the running configuration or a reboot applies a new kernel.
 - **Voxloom**: queue totals, active titles, current workflow stage, and reported generation progress and device.
 - **GPU & inference**: GPU utilisation, VRAM, temperatures, and loaded Ollama models.
-- **Backups & scrubs**: replication service state, last confirmed success, and ZFS scrub progress.
-- **Service health**: systemd service state and recent errors.
+- **Backups & scrubs**: replication service state, last confirmed success with opt-in staleness flags, restart counts, and ZFS scrub progress.
+- **Service health**: systemd service state, uptime streaks, restart counts and recent errors.
 - **News**: the top three BBC News headlines.
 
 The design uses Inter, a blue-violet gradient, and translucent panels. [DESIGN.md](DESIGN.md) sets out the design rules, which are grounded in the [Apple Design System Catalog](https://github.com/mjmirza/apple-design-system).
@@ -46,6 +49,9 @@ nix run . -- --preview voxloom.png --page voxloom
 nix run . -- --preview gpu.png --page gpu
 nix run . -- --preview backups.png --page backups
 nix run . -- --preview services.png --page services
+nix run . -- --preview hardware.png --page hardware
+nix run . -- --preview network.png --page network
+nix run . -- --preview rebuild.png --page rebuild
 nix run . -- --preview-all contact-sheet.png
 nix run . -- --check-contrast
 nix run . -- --selftest

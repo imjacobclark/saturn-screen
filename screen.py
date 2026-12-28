@@ -1,17 +1,19 @@
 """Render and drive the USB35INCHIPSV2 landscape display. Design rules: DESIGN.md."""
 import argparse
+import fcntl
 import json
 import logging
 import math
 import os
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from http.client import HTTPException
 from pathlib import Path
@@ -31,7 +33,7 @@ WEATHER_URL = (
     "&timezone=Europe%2FLondon&forecast_days=1"
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
-DEFAULT_PAGES = ("clock", "system", "zfs", "voxloom", "gpu", "backups", "services", "news")
+DEFAULT_PAGES = ("clock", "system", "hardware", "zfs", "network", "rebuild", "voxloom", "gpu", "backups", "services", "news")
 # Mutated at startup from SATURN_PAGES; page_indicator and previews follow this binding.
 PAGES = list(DEFAULT_PAGES)
 PRIMARY, SECONDARY = "#f7f9ff", "#d0dced"
@@ -237,9 +239,55 @@ def gpu_status(ollama_url):
 def unit_status(units):
     if not units:
         return {}
-    output = run_command("systemctl", "show", "--property=Id,LoadState,ActiveState,Result,ExecMainStatus,InvocationID", *units)
+    output = run_command("systemctl", "show", "--property=Id,LoadState,ActiveState,Result,ExecMainStatus,InvocationID,NRestarts,ExecMainStartTimestampMonotonic", *units)
     return {item["Id"]: item for block in output.strip().split("\n\n")
             if (item := dict(line.split("=", 1) for line in block.splitlines() if "=" in line)).get("Id")}
+
+
+def format_uptick(seconds):
+    """Human uptime for a detail line: days and hours, then hours and minutes."""
+    minutes = max(0, round(seconds / 60))
+    days, hours = divmod(minutes, 1440)
+    hours, minutes = divmod(hours, 60)
+    if days:
+        return f"up {days}d {hours}h"
+    if hours:
+        return f"up {hours}h {minutes}m"
+    return f"up {minutes}m"
+
+
+def uptime_streak(info):
+    """Time since the unit's main process started, from its boot-relative timestamp."""
+    try:
+        started = int(info.get("ExecMainStartTimestampMonotonic", 0)) / 1e6
+    except (TypeError, ValueError):
+        return None
+    if started <= 0:
+        return None
+    return format_uptick(max(0.0, time.clock_gettime(time.CLOCK_BOOTTIME) - started))
+
+
+def normalize_backups(raw):
+    """Accept plain unit strings or structured {unit, staleAfterHours} entries."""
+    normalized = {}
+    for label, value in raw.items():
+        if isinstance(value, str):
+            normalized[label] = {"unit": value, "stale_after_hours": None}
+        elif isinstance(value, dict) and isinstance(value.get("unit"), str):
+            threshold = value.get("staleAfterHours")
+            valid = isinstance(threshold, (int, float)) and not isinstance(threshold, bool) and threshold > 0
+            normalized[label] = {"unit": value["unit"],
+                                 "stale_after_hours": float(threshold) if valid else None}
+        else:
+            logging.warning("Ignoring malformed backup entry %s", label)
+    return normalized
+
+
+def is_stale(last, hours, now):
+    """True when the last recorded success is older than the opted-in threshold."""
+    if hours is None or last is None:
+        return False
+    return (now - last).total_seconds() > hours * 3600
 
 
 def http_health(url):
@@ -288,9 +336,11 @@ def scrub_status():
 
 
 def backup_status(backups):
-    units = unit_status(backups.values())
+    units = unit_status(tuple(entry["unit"] for entry in backups.values()))
     rows = []
-    for label, unit in backups.items():
+    now = datetime.now(LONDON)
+    for label, entry in backups.items():
+        unit = entry["unit"]
         info = units.get(unit, {})
         state = info.get("ActiveState", "unknown")
         marker = Path("/var/lib") / unit.removesuffix(".service") / "last-success"
@@ -304,10 +354,133 @@ def backup_status(backups):
             if state == "inactive" and info.get("Result") == "success" and invocation and invocation != "0" * 32:
                 log = attempt("Backup history", lambda: run_command("journalctl", f"_SYSTEMD_INVOCATION_ID={invocation}", "--grep=^Backup complete$", "--lines=1", "--output=json", "--no-pager"))
                 if log and log.strip():
-                    entry = json.loads(log.splitlines()[-1])
-                    last = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1e6, LONDON)
-        rows.append((label, state, last))
+                    record = json.loads(log.splitlines()[-1])
+                    last = datetime.fromtimestamp(int(record["__REALTIME_TIMESTAMP"]) / 1e6, LONDON)
+        rows.append((label, state, last, is_stale(last, entry["stale_after_hours"], now),
+                     info.get("NRestarts", "0")))
     return rows, attempt("ZFS scrub", scrub_status)
+
+
+def config_freshness():
+    """Activation age and boot drift for the running NixOS configuration."""
+    current = os.readlink("/run/current-system")
+    booted = os.readlink("/run/booted-system")
+    swapped = datetime.fromtimestamp(os.lstat("/run/current-system").st_ctime, LONDON)
+    days = max(0, (datetime.now(LONDON) - swapped).days)
+    modules = Path(current) / "kernel-modules"
+    kernel_pending = modules.is_dir() and os.uname().release not in {path.name for path in modules.iterdir()}
+    return {"days": days, "swapped": swapped, "kernel_pending": kernel_pending,
+            "drift": current != booted}
+
+
+DEFAULT_NETWORK_TARGETS = (("1.1.1.1", 443), ("feeds.bbci.co.uk", 443))
+
+
+def tcp_latency(host, port, timeout=3):
+    """Milliseconds to establish a TCP connection, or None when unreachable."""
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            pass
+    except OSError:
+        return None
+    return round((time.monotonic() - started) * 1000)
+
+
+def dns_latency(host, timeout=3):
+    """Milliseconds to resolve a name, or None when resolution fails."""
+    started = time.monotonic()
+    try:
+        socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return None
+    return round((time.monotonic() - started) * 1000)
+
+
+def local_links():
+    """Up to three non-loopback interfaces with their state and IPv4 address."""
+    links = []
+    try:
+        names = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        return links
+    for name in names:
+        if name == "lo":
+            continue
+        try:
+            state = Path(f"/sys/class/net/{name}/operstate").read_text().strip()
+        except OSError:
+            state = "unknown"
+        address = None
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                packed = fcntl.ioctl(probe.fileno(), 0x8915, struct.pack("256s", name[:15].encode()))
+            address = socket.inet_ntoa(packed[20:24])
+        except (OSError, ValueError):
+            pass
+        links.append((name, state, address))
+    return links[:3]
+
+
+def network_targets():
+    raw = os.environ.get("SATURN_NETWORK_TARGETS", "")
+    if not raw:
+        return DEFAULT_NETWORK_TARGETS
+    try:
+        targets = [(entry["host"], int(entry["port"])) for entry in json.loads(raw)]
+    except (ValueError, KeyError, TypeError):
+        logging.warning("Invalid SATURN_NETWORK_TARGETS; using defaults")
+        return DEFAULT_NETWORK_TARGETS
+    return targets or DEFAULT_NETWORK_TARGETS
+
+
+def network_status():
+    """Reachability readings: per-target latency, the best round trip, DNS and links."""
+    latencies = [tcp_latency(host, port) for host, port in network_targets()]
+    return {"latencies": latencies,
+            "rtt": min((value for value in latencies if value is not None), default=None),
+            "dns": dns_latency("api.open-meteo.com"),
+            "links": local_links()}
+
+
+def hardware_sensors(hwmon_root=Path("/sys/class/hwmon"), block_root=Path("/sys/block")):
+    """Labelled temperatures, fan speeds and drive models readable without privileges."""
+    temperatures, fans = {}, []
+    for device in sorted(hwmon_root.glob("hwmon*")):
+        try:
+            driver = (device / "name").read_text().strip()
+        except OSError:
+            continue
+        for reading in sorted(device.glob("temp*_input")):
+            try:
+                label = reading.with_name(reading.name[: -len("_input")] + "_label")
+                name = label.read_text().strip() or driver
+                value = round(int(reading.read_text()) / 1000)
+            except (OSError, ValueError):
+                continue
+            if -20 <= value <= 150:
+                temperatures[name] = max(value, temperatures.get(name, value))
+        for fan in sorted(device.glob("fan*_input")):
+            try:
+                rpm = int(fan.read_text())
+            except (OSError, ValueError):
+                continue
+            if rpm > 0:
+                fans.append((driver, rpm))
+    ranked_temps = sorted(temperatures.items(), key=lambda item: -item[1])[:3]
+    ranked_fans = sorted(fans, key=lambda fan: -fan[1])[:3]
+    drives = []
+    try:
+        for block in sorted(block_root.iterdir()):
+            try:
+                model = (block / "device" / "model").read_text().strip()
+            except OSError:
+                continue
+            if model:
+                drives.append((block.name, model))
+    except OSError:
+        pass
+    return ranked_temps, ranked_fans, drives[:2]
 
 
 @lru_cache(maxsize=1)
@@ -558,14 +731,20 @@ def render_backups(now, status):
         text(draw, (38, 76), "Backup status unavailable", 19, SECONDARY)
         return image.convert("RGB")
     rows, scrubs = status
-    for i, (label, state, last) in enumerate(rows[:3]):
+    for i, (label, state, last, stale, restarts) in enumerate(rows[:3]):
         y = 60 + i * 48
         if i:
             draw.line((38, y, 442, y), fill=HAIRLINE)
         text(draw, (38, y + 2), label, 18, PRIMARY, 550, width=215)
         timestamp = last.strftime("Last %d %b %H:%M") if last else "No recorded success"
         detail = "Running" if state in ("active", "activating") else "Idle" if state == "inactive" else state.capitalize()
-        text(draw, (38, y + 24), detail, 18, CRITICAL if state == "failed" else NORMAL if state in ("active", "activating") else SECONDARY)
+        colour = CRITICAL if state == "failed" else NORMAL if state in ("active", "activating") else SECONDARY
+        if stale:
+            detail += " · STALE"
+            colour = WARNING
+        if restarts not in ("0", "", None):
+            detail += f" · {restarts} restarts"
+        text(draw, (38, y + 24), detail, 18, colour, width=205)
         text(draw, (442, y + 14), timestamp, 18, SECONDARY, anchor="ra", width=190)
     text(draw, (38, 227), "ZFS scrub", 18, SECONDARY)
     if scrubs:
@@ -590,11 +769,17 @@ def render_services(now, services, units):
         state = info.get("ActiveState", "unknown")
         result = info.get("Result", "")
         health = info.get("HTTPHealth")
-        detail = (health or "Running") if state == "active" else state.capitalize()
+        if state == "active":
+            detail = health or uptime_streak(info) or "Running"
+        else:
+            detail = state.capitalize()
         if state == "failed" and result and result != "success":
             detail = f"{result} · {info.get('ExecMainStatus', '—')}"
-        elif info.get("LastError") and health in (None, "Healthy"):
+        if info.get("LastError") and health in (None, "Healthy"):
             detail += f" · error {info['LastError']}"
+        restarts = info.get("NRestarts", "0")
+        if restarts not in ("0", "", None):
+            detail += f" · {restarts} restarts"
         colour = NORMAL if state == "active" else CRITICAL if state == "failed" else WARNING
         if state == "active" and info.get("LastError"):
             colour = WARNING
@@ -604,6 +789,88 @@ def render_services(now, services, units):
         text(draw, (442, y + 7), detail, 18, colour, anchor="ra", width=210)
     if not services:
         text(draw, (38, 76), "No services configured", 19, SECONDARY)
+    return image.convert("RGB")
+
+
+def render_hardware(now, sensors):
+    image, draw = canvas((18, 56, 462, 170), (18, 182, 462, PANEL_BOTTOM))
+    header(draw, "Hardware", now)
+    page_indicator(draw, "hardware")
+    if sensors is None:
+        text(draw, (38, 76), "Sensor data unavailable", 19, SECONDARY)
+        return image.convert("RGB")
+    temps, fans, drives = sensors
+    if not temps:
+        text(draw, (38, 76), "No temperature sensors visible", 19, SECONDARY)
+    for i, (name, value) in enumerate(temps):
+        y = 60 + i * 37
+        if i:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        text(draw, (38, y + 7), name, 19, PRIMARY, 550, width=240)
+        colour = CRITICAL if value >= 90 else WARNING if value >= 80 else PRIMARY
+        text(draw, (442, y + 5), f"{value}°C", 25, colour, 550, anchor="ra", width=150)
+    text(draw, (38, 190), "Fans & drives", 18, SECONDARY)
+    # Fans lead; at most two share the panel with one drive, keeping three rows.
+    entries = [(f"Fan · {driver}", f"{rpm} RPM", True) for driver, rpm in fans[:2]]
+    entries += [(f"{block} · {model}", "", False) for block, model in drives[:1]]
+    if not entries:
+        text(draw, (38, 214), "Nothing enumerated", 19, SECONDARY)
+    for i, (name, value, numeric) in enumerate(entries):
+        y = 212 + i * 26
+        if i:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        text(draw, (38, y + 3), name, 19, PRIMARY, 550, width=250)
+        if numeric:
+            text(draw, (442, y + 1), value, 21, PRIMARY, 550, anchor="ra", width=150)
+    return image.convert("RGB")
+
+
+def render_rebuild(now, freshness):
+    image, draw = canvas((18, 56, 462, PANEL_BOTTOM))
+    header(draw, "Configuration", now)
+    page_indicator(draw, "rebuild")
+    if freshness is None:
+        text(draw, (38, 76), "Configuration age unavailable", 19, SECONDARY)
+        return image.convert("RGB")
+    info = freshness
+    text(draw, (38, 76), "Days since activation", 20, SECONDARY, 550)
+    text(draw, (38, 143), str(info["days"]), 45, weight=550, anchor="ls")
+    draw.line((38, 176, 442, 176), fill=HAIRLINE)
+    if info["kernel_pending"]:
+        word, colour = "Reboot to apply the new kernel", WARNING
+    elif info["drift"]:
+        word, colour = "Configuration newer than boot", SECONDARY
+    else:
+        word, colour = "Boot matches configuration", NORMAL
+    text(draw, (38, 196), word, 21, colour, 600, width=404)
+    text(draw, (38, 232), info["swapped"].strftime("Activated %d %b %H:%M"), 18, SECONDARY)
+    text(draw, (442, 232), f"Kernel {os.uname().release}", 18, SECONDARY, anchor="ra", width=200)
+    return image.convert("RGB")
+
+
+def render_network(now, status):
+    image, draw = canvas((18, 56, 462, 170), (18, 182, 462, PANEL_BOTTOM))
+    header(draw, "Network", now)
+    page_indicator(draw, "network")
+    if status is None:
+        text(draw, (38, 76), "Network readings unavailable", 19, SECONDARY)
+        return image.convert("RGB")
+    draw.line((240, 76, 240, 150), fill=HAIRLINE)
+    readings = ((38, "Internet", status["rtt"], "Reachable" if status["rtt"] is not None else "Unreachable"),
+                (260, "DNS", status["dns"], "Resolved" if status["dns"] is not None else "Failed"))
+    for left, name, value, word in readings:
+        text(draw, (left, 69), name, 20, SECONDARY, 550)
+        text(draw, (left, 130), "—" if value is None else f"{value} ms", 45, weight=550, anchor="ls")
+        text(draw, (left, 146), word, 18, NORMAL if value is not None else CRITICAL, 550)
+    text(draw, (38, 190), "Interfaces", 18, SECONDARY)
+    if not status["links"]:
+        text(draw, (38, 214), "No interfaces visible", 19, SECONDARY)
+    for i, (name, state, address) in enumerate(status["links"][:3]):
+        y = 212 + i * 26
+        if i:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        text(draw, (38, y + 3), f"{name} · {state.capitalize()}", 19, PRIMARY, 550, width=250)
+        text(draw, (442, y + 4), address or "—", 18, SECONDARY, anchor="ra", width=160)
     return image.convert("RGB")
 
 
@@ -816,6 +1083,12 @@ def frame_for(page, now, state, cfg):
     if page == "services":
         return render_services(now, cfg["services"],
                                attempt("Services", lambda: service_status(cfg["services"], cfg["health_urls"])))
+    if page == "hardware":
+        return render_hardware(now, attempt("Hardware sensors", hardware_sensors))
+    if page == "rebuild":
+        return render_rebuild(now, attempt("Configuration age", config_freshness))
+    if page == "network":
+        return render_network(now, attempt("Network status", network_status))
     source = state["sources"]["weather"]
     return render_clock(now, source["value"], source["updated"] if source["stale"] else None)
 
@@ -839,13 +1112,26 @@ def sample_frame(page, now):
     if page == "gpu":
         return render_gpu(now, ([("Tesla P100-PCIE-16GB", 64, 11200, 16384, 68), ("Quadro P620", 32, 1200, 2048, 51)], [{"name": "qwen4:35b"}]))
     if page == "backups":
-        return render_backups(now, ([("Saturn → Titan", "inactive", now), ("Titan → Iapetus", "activating", now), ("Rhea → Hyperion", "failed", now)], [("iapetus", "Scrubbing 64.2%", True)]))
+        return render_backups(now, ([("Saturn → Titan", "inactive", now - timedelta(hours=5), True, "0"),
+                                     ("Titan → Iapetus", "activating", now, False, "2"),
+                                     ("Rhea → Hyperion", "failed", None, False, "1")],
+                                    [("iapetus", "Scrubbing 64.2%", True)]))
     if page == "services":
         services = {name: name for name in ("Caddy", "BookOrbit", "Voxloom", "Open Notebook", "Audiobookshelf", "Ollama")}
         units = {name: {"ActiveState": "active", "HTTPHealth": "Healthy"} for name in services}
         units["Voxloom"]["LastError"] = "12:43"
         units["Ollama"] = {"ActiveState": "failed", "Result": "exit-code", "ExecMainStatus": "1"}
         return render_services(now, services, units)
+    if page == "hardware":
+        return render_hardware(now, ([("Tdie", 52), ("NVMe", 41), ("Motherboard", 33)],
+                                     [("nct6798", 1240), ("it8686", 860)],
+                                     [("nvme0n1", "Samsung SSD 970 EVO Plus 1TB")]))
+    if page == "rebuild":
+        return render_rebuild(now, {"days": 12, "swapped": now - timedelta(days=12, hours=5),
+                                    "kernel_pending": True, "drift": True})
+    if page == "network":
+        return render_network(now, {"latencies": [24, None], "rtt": 24, "dns": 11,
+                                    "links": [("enp5s0", "up", "192.168.1.50"), ("wlan0", "down", None)]})
     if page == "clock":
         return render_clock(now, (8, 2, True, 10, 4))
     raise ValueError(f"unknown page {page}")
@@ -991,6 +1277,42 @@ def selftest():
     tick_source(source, lambda: clock[0] + 599)
     check("source not refetched early", source["updated"] is not None)
 
+    # Uptime phrasing, backup truthfulness inputs and hardware parsing.
+    check("uptick days", format_uptick(3 * 86400 + 2 * 3600 + 600) == "up 3d 2h")
+    check("uptick hours", format_uptick(90 * 60) == "up 1h 30m")
+    check("uptick minutes", format_uptick(125) == "up 2m")
+    recent = int((time.clock_gettime(time.CLOCK_BOOTTIME) - 125) * 1e6)
+    check("streak from monotonic", (uptime_streak({"ExecMainStartTimestampMonotonic": str(recent)}) or "").startswith("up "))
+    check("streak absent when stopped", uptime_streak({"ExecMainStartTimestampMonotonic": "0"}) is None)
+    now_dt = datetime(2026, 12, 28, 12, 0, tzinfo=LONDON)
+    check("stale past threshold", is_stale(now_dt - timedelta(hours=4), 3, now_dt))
+    check("stale within threshold", not is_stale(now_dt - timedelta(hours=2), 3, now_dt))
+    check("stale needs threshold", not is_stale(now_dt - timedelta(days=9), None, now_dt))
+    check("stale needs history", not is_stale(None, 3, now_dt))
+    normalized = normalize_backups({"A": "u.service", "B": {"unit": "v.service", "staleAfterHours": 3},
+                                    "C": {"unit": "w.service", "staleAfterHours": 0}, "D": 123})
+    check("backup coercion", normalized == {"A": {"unit": "u.service", "stale_after_hours": None},
+                                            "B": {"unit": "v.service", "stale_after_hours": 3.0},
+                                            "C": {"unit": "w.service", "stale_after_hours": None}})
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        hwmon = root / "hwmon0"
+        hwmon.mkdir()
+        (hwmon / "name").write_text("testdriver")
+        (hwmon / "temp1_input").write_text("52000")
+        (hwmon / "temp1_label").write_text("Tdie")
+        (hwmon / "temp2_input").write_text("not-a-number")
+        (hwmon / "fan1_input").write_text("1240")
+        block = root / "block" / "sda" / "device"
+        block.mkdir(parents=True)
+        (block / "model").write_text("Test Disk 1TB")
+        temps, fans, drives = hardware_sensors(root, root / "block")
+        check("sensor temps parsed", temps == [("Tdie", 52)])
+        check("sensor fans parsed", fans == [("testdriver", 1240)])
+        check("sensor drives parsed", drives == [("sda", "Test Disk 1TB")])
+    check("closed port unreachable", tcp_latency("127.0.0.1", 1, timeout=0.3) is None)
+
     check("sample contrast audit", check_contrast())
 
     if failures:
@@ -1009,7 +1331,7 @@ def run(args):
     jump_issues = os.environ.get("SATURN_JUMP_ISSUES", "1") != "0"
     cfg = {"services": json.loads(os.environ.get("SATURN_SERVICES", "{}")),
            "health_urls": json.loads(os.environ.get("SATURN_HEALTH_URLS", "{}")),
-           "backups": json.loads(os.environ.get("SATURN_BACKUPS", "{}")),
+           "backups": normalize_backups(json.loads(os.environ.get("SATURN_BACKUPS", "{}"))),
            "voxloom_url": os.environ.get("SATURN_VOXLOOM_URL", "http://127.0.0.1:8788/api/v1"),
            "ollama_url": os.environ.get("SATURN_OLLAMA_URL", "http://127.0.0.1:11434")}
     ticks = cpu_times()

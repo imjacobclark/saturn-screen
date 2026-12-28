@@ -21,8 +21,8 @@ in {
       description = "Seconds to show each dashboard page before switching.";
     };
     pages = lib.mkOption {
-      type = lib.types.listOf (lib.types.enum [ "clock" "system" "zfs" "voxloom" "gpu" "backups" "services" "news" ]);
-      default = [ "clock" "system" "zfs" "voxloom" "gpu" "backups" "services" "news" ];
+      type = lib.types.listOf (lib.types.enum [ "clock" "system" "hardware" "zfs" "network" "rebuild" "voxloom" "gpu" "backups" "services" "news" ]);
+      default = [ "clock" "system" "hardware" "zfs" "network" "rebuild" "voxloom" "gpu" "backups" "services" "news" ];
       description = "Pages to rotate through, in order.";
     };
     jumpToIssues = lib.mkOption {
@@ -73,10 +73,42 @@ in {
       default = { };
       description = "HTTP health endpoints keyed by monitored service display name.";
     };
+    networkTargets = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          host = lib.mkOption {
+            type = lib.types.str;
+            description = "Hostname or address to probe.";
+          };
+          port = lib.mkOption {
+            type = lib.types.port;
+            default = 443;
+            description = "TCP port to connect to.";
+          };
+        };
+      });
+      default = [ { host = "1.1.1.1"; port = 443; } { host = "feeds.bbci.co.uk"; port = 443; } ];
+      description = "TCP endpoints probed for reachability latency; the fastest successful probe is shown.";
+    };
     backups = lib.mkOption {
-      type = lib.types.attrsOf lib.types.str;
+      type = lib.types.attrsOf (lib.types.oneOf [
+        lib.types.str
+        (lib.types.submodule {
+          options = {
+            unit = lib.mkOption {
+              type = lib.types.str;
+              description = "Systemd unit performing the backup.";
+            };
+            staleAfterHours = lib.mkOption {
+              type = lib.types.nullOr lib.types.number;
+              default = null;
+              description = "Flag STALE when the last recorded success is older than this many hours; leave null for event-driven backups.";
+            };
+          };
+        })
+      ]);
       default = { };
-      description = "Display names and backup units with last-success markers in their state directories (up to three).";
+      description = "Display names mapped to a backup unit, or to { unit, staleAfterHours } for staleness judgement (up to three).";
     };
   };
   assertions = [
@@ -117,6 +149,7 @@ in {
         SATURN_PAGES = builtins.toJSON cfg.pages;
         SATURN_JUMP_ISSUES = if cfg.jumpToIssues then "1" else "0";
         SATURN_QUIET_HOURS = builtins.toJSON cfg.quietHours;
+        SATURN_NETWORK_TARGETS = builtins.toJSON cfg.networkTargets;
       };
       serviceConfig = {
         ExecStartPre = "+${pkgs.systemd}/bin/udevadm trigger --action=change --settle /dev/serial/by-id/usb-Turing_UsbMonitor_USB35INCHIPSV2-if00";

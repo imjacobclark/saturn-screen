@@ -39,6 +39,12 @@ NORMAL, WARNING, CRITICAL = "#8abfff", "#ffd58a", "#ffb3ae"
 TRACK, HAIRLINE = "#192237", "#54637b"
 PANEL_RADIUS = 24
 PANEL_BOTTOM = 294
+CONTRAST_MIN = 4.5
+# Set only while auditing: record every text run's box and colour, and skip drawing
+# glyphs so backgrounds can be measured beneath them.
+RECORD_TEXT = False
+SUPPRESS_TEXT = False
+TEXT_RUNS = []
 
 
 def weather():
@@ -347,7 +353,10 @@ def text(draw, position, value, size, colour=PRIMARY, weight=400, anchor="la", w
         while value and font.getlength(value + "…") > width:
             value = value[:-1]
         value += "…"
-    draw.text(position, value, font=font, fill=colour, anchor=anchor)
+    if RECORD_TEXT:
+        TEXT_RUNS.append((draw.textbbox(position, value, font=font, anchor=anchor), colour))
+    if not SUPPRESS_TEXT:
+        draw.text(position, value, font=font, fill=colour, anchor=anchor)
 
 
 def header(draw, title, now, updated=None):
@@ -811,6 +820,95 @@ def frame_for(page, now, state, cfg):
     return render_clock(now, source["value"], source["updated"] if source["stale"] else None)
 
 
+def sample_frame(page, now):
+    """Deterministic sample data per page, shared by previews, contact sheets and audits."""
+    if page == "system":
+        return render_system(now, 23, 41, 45, 68)
+    if page == "zfs":
+        return render_zfs(now, [("saturn", "ONLINE", 23), ("titan", "ONLINE", 32),
+                                ("iapetus", "ONLINE", 37), ("rhea", "ONLINE", 99)])
+    if page == "news":
+        return render_news(now, [
+            "Sample headline that fits on one line",
+            "A longer sample headline that needs a second line to fit on the display",
+            "A sample headline as long as the longest ones in the feed, which runs on to a third line of text"])
+    if page == "voxloom":
+        return render_voxloom(now, ({"queued": 31, "completed": 7, "failed": 3}, [
+            {"title": "Theorem Proving in Lean 4", "kind": "audiobook", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "45% 450/1000", "generation_device": "Tesla P100"},
+            {"title": "Inside the Transformer", "kind": "podcast", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "Episode 1 of 1", "generation_device": "Auto (Notebook)"}]))
+    if page == "gpu":
+        return render_gpu(now, ([("Tesla P100-PCIE-16GB", 64, 11200, 16384, 68), ("Quadro P620", 32, 1200, 2048, 51)], [{"name": "qwen4:35b"}]))
+    if page == "backups":
+        return render_backups(now, ([("Saturn → Titan", "inactive", now), ("Titan → Iapetus", "activating", now), ("Rhea → Hyperion", "failed", now)], [("iapetus", "Scrubbing 64.2%", True)]))
+    if page == "services":
+        services = {name: name for name in ("Caddy", "BookOrbit", "Voxloom", "Open Notebook", "Audiobookshelf", "Ollama")}
+        units = {name: {"ActiveState": "active", "HTTPHealth": "Healthy"} for name in services}
+        units["Voxloom"]["LastError"] = "12:43"
+        units["Ollama"] = {"ActiveState": "failed", "Result": "exit-code", "ExecMainStatus": "1"}
+        return render_services(now, services, units)
+    if page == "clock":
+        return render_clock(now, (8, 2, True, 10, 4))
+    raise ValueError(f"unknown page {page}")
+
+
+def render_contact_sheet(now):
+    """Combine every enabled page into one grid, four across."""
+    cols = min(4, len(PAGES))
+    rows = (len(PAGES) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * WIDTH, rows * HEIGHT))
+    for index, page in enumerate(PAGES):
+        sheet.paste(sample_frame(page, now), ((index % cols) * WIDTH, (index // cols) * HEIGHT))
+    return sheet
+
+
+def luminance(colour):
+    def channel(value):
+        scaled = value / 255
+        return scaled / 12.92 if scaled <= 0.03928 else ((scaled + 0.055) / 1.055) ** 2.4
+    red, green, blue = (channel(value) for value in colour)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast_ratio(foreground, background):
+    darker, lighter = sorted((luminance(foreground), luminance(background)))
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def parse_colour(value):
+    return tuple(int(value[index:index + 2], 16) for index in (1, 3, 5))
+
+
+def check_contrast():
+    """Audit every sample page: each text run against the brightest pixels behind it.
+
+    Pages are rendered without glyphs, so the measurement reflects the panel surface
+    text would sit on, never the text measured against itself.
+    """
+    global RECORD_TEXT, SUPPRESS_TEXT
+    now = datetime.now(LONDON)
+    worst = (math.inf, "")
+    RECORD_TEXT = SUPPRESS_TEXT = True
+    try:
+        for page in DEFAULT_PAGES:
+            TEXT_RUNS.clear()
+            frame = sample_frame(page, now)
+            pixels = frame.load()
+            for box, colour in TEXT_RUNS:
+                left, top = max(0, box[0] - 1), max(0, box[1] - 1)
+                right, bottom = min(WIDTH, box[2] + 2), min(HEIGHT, box[3] + 2)
+                brightest = max((pixels[x, y] for x in range(left, right, 2)
+                                 for y in range(top, bottom, 2)), key=luminance)
+                ratio = contrast_ratio(parse_colour(colour), brightest)
+                if ratio < worst[0]:
+                    worst = (ratio, f"{page}: {colour} on brightest panel pixel")
+                if ratio < CONTRAST_MIN:
+                    print(f"FAIL contrast {page}: {colour} measures {ratio:.2f}:1, below {CONTRAST_MIN}:1")
+    finally:
+        RECORD_TEXT = SUPPRESS_TEXT = False
+    print(f"Worst text contrast: {worst[0]:.2f}:1 ({worst[1]})")
+    return worst[0] >= CONTRAST_MIN
+
+
 def selftest():
     """Check the scheduler, configuration and layout logic without hardware or network."""
     failures = []
@@ -892,6 +990,8 @@ def selftest():
     check("source success honours interval", source["due"] == clock[0] + 600)
     tick_source(source, lambda: clock[0] + 599)
     check("source not refetched early", source["updated"] is not None)
+
+    check("sample contrast audit", check_contrast())
 
     if failures:
         for name in failures:
@@ -989,7 +1089,12 @@ def main():
     parser.add_argument("--device", default="/dev/saturn-screen")
     parser.add_argument("--brightness", type=int, choices=range(101), default=75)
     parser.add_argument("--reverse", action="store_true")
-    parser.add_argument("--preview", help="Render a sample PNG without hardware or network")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--preview", help="Render a sample PNG of one page without hardware or network")
+    modes.add_argument("--preview-all", dest="preview_all", metavar="PNG",
+                       help="Render every enabled page into one contact-sheet PNG")
+    parser.add_argument("--check-contrast", action="store_true",
+                        help="Measure sample-page text contrast and exit nonzero below 4.5:1")
     parser.add_argument("--selftest", action="store_true", help="Run the built-in logic checks and exit")
     parser.add_argument("--page", help="Page to preview; defaults to clock when enabled")
     parser.add_argument("--rotate", type=int, choices=range(5, 3601), default=15,
@@ -997,40 +1102,19 @@ def main():
     args = parser.parse_args()
     if args.selftest:
         sys.exit(0 if selftest() else 1)
+    if args.check_contrast:
+        sys.exit(0 if check_contrast() else 1)
     PAGES[:] = resolve_pages()
-    if args.preview:
-        if args.page is None:
-            args.page = "clock" if "clock" in PAGES else PAGES[0]
-        elif args.page not in PAGES:
-            parser.error(f"--page {args.page} is not enabled; enabled pages: {', '.join(PAGES)}")
+    if args.preview or args.preview_all:
         now = datetime.now(LONDON)
-        if args.page == "system":
-            frame = render_system(now, 23, 41, 45, 68)
-        elif args.page == "zfs":
-            frame = render_zfs(now, [("saturn", "ONLINE", 23), ("titan", "ONLINE", 32),
-                                     ("iapetus", "ONLINE", 37), ("rhea", "ONLINE", 99)])
-        elif args.page == "news":
-            frame = render_news(now, [
-                "Sample headline that fits on one line",
-                "A longer sample headline that needs a second line to fit on the display",
-                "A sample headline as long as the longest ones in the feed, which runs on to a third line of text"])
-        elif args.page == "voxloom":
-            frame = render_voxloom(now, ({"queued": 31, "completed": 7, "failed": 3}, [
-                {"title": "Theorem Proving in Lean 4", "kind": "audiobook", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "45% 450/1000", "generation_device": "Tesla P100"},
-                {"title": "Inside the Transformer", "kind": "podcast", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "Episode 1 of 1", "generation_device": "Auto (Notebook)"}]))
-        elif args.page == "gpu":
-            frame = render_gpu(now, ([("Tesla P100-PCIE-16GB", 64, 11200, 16384, 68), ("Quadro P620", 32, 1200, 2048, 51)], [{"name": "qwen4:35b"}]))
-        elif args.page == "backups":
-            frame = render_backups(now, ([("Saturn → Titan", "inactive", now), ("Titan → Iapetus", "activating", now), ("Rhea → Hyperion", "failed", now)], [("iapetus", "Scrubbing 64.2%", True)]))
-        elif args.page == "services":
-            services = {name: name for name in ("Caddy", "BookOrbit", "Voxloom", "Open Notebook", "Audiobookshelf", "Ollama")}
-            units = {name: {"ActiveState": "active", "HTTPHealth": "Healthy"} for name in services}
-            units["Voxloom"]["LastError"] = "12:43"
-            units["Ollama"] = {"ActiveState": "failed", "Result": "exit-code", "ExecMainStatus": "1"}
-            frame = render_services(now, services, units)
+        if args.preview:
+            if args.page is None:
+                args.page = "clock" if "clock" in PAGES else PAGES[0]
+            elif args.page not in PAGES:
+                parser.error(f"--page {args.page} is not enabled; enabled pages: {', '.join(PAGES)}")
+            sample_frame(args.page, now).save(args.preview)
         else:
-            frame = render_clock(now, (8, 2, True, 10, 4))
-        frame.save(args.preview)
+            render_contact_sheet(now).save(args.preview_all)
     else:
         run(args)
 

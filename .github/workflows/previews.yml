@@ -1,0 +1,41 @@
+name: Previews
+
+on:
+  pull_request:
+    paths:
+      - screen.py
+      - package.nix
+      - flake.nix
+      - DESIGN.md
+      - .github/workflows/previews.yml
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Nix
+        run: sh <(curl -L https://nixos.org/nix/install) --no-daemon
+        shell: bash
+      - name: Build and self-test
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix.sh
+          nix build .#
+          ./result/bin/saturn-screen --selftest
+      - name: Contrast gate
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix.sh
+          ./result/bin/saturn-screen --check-contrast
+      - name: Contact sheet
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix.sh
+          mkdir -p previews
+          ./result/bin/saturn-screen --preview-all previews/contact-sheet.png
+      - name: Design pin check
+        continue-on-error: true
+        run: ./design-pin-check.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contact-sheet
+          path: previews/contact-sheet.png

@@ -37,6 +37,41 @@ We apply the principles only. This is not an Apple platform, so do not add San F
 - **Third-party content:** credit the source by name in plain text. Do not use its logo.
 - **Motion:** none. The panel redraws slowly, so pages switch with a single full frame.
 
+## Catalog mapping
+
+Every surface names the component it translates, so reviews check intent as well as pixels. Rows are added as features land.
+
+| Surface | Catalog component | Translation here |
+|---|---|---|
+| Carousel marks | Page controls | One mark per enabled page; the active mark changes shape and brightness |
+| Clock weather context | Widgets and complications spirit | Glanceable surroundings for the dominant clock figure |
+| CPU, memory, VRAM and pool fills | Gauges | Fill proportional to usage, thresholds chosen by meaning (80 %, 90 %) |
+| Headlines, services, backups, jobs | Lists and tables | At most three rows per panel, split by a hairline |
+| Night blackout | *(device state, not UI)* | Recorded in the deviations register |
+
+## Feature checklist
+
+Before a page or feature ships, confirm each item:
+
+- [ ] A catalog mapping row above exists, or the change adds one.
+- [ ] Every text run measures at least 4.5:1 against the brightest panel pixels behind it (`--check-contrast`).
+- [ ] Type never drops below 18 px and the page's dominant figure stays largest.
+- [ ] Status is written as a word; colour never carries meaning alone.
+- [ ] Missing data shows a dash or says unavailable, never a substituted zero; stale data says when it was last updated.
+- [ ] Lists hold at most three items per panel; text wraps before it shortens.
+- [ ] The frame is static: no motion, no animation, a single full-frame switch.
+- [ ] Shared margins, panel geometry and type tokens are reused rather than reinvented.
+- [ ] Third-party content is credited by name in plain text, without logos.
+- [ ] `--selftest` passes and the contact sheet has been eyeballed.
+
+## Deviations register
+
+Exceptions to the catalog, recorded with their reasoning. The register grows as features land.
+
+| Deviation | Reasoning | Date |
+|---|---|---|
+| Quiet hours turn the panel fully off instead of dimming | The display has no appearance setting and lives in often-dim rooms; while dark, legibility and material rules do not apply, and restoration is immediate on wake | 2026-12-28 |
+
 ## Deliberate exceptions
 
 The catalogue covers interactive apps on Apple platforms. These parts are left out on purpose:

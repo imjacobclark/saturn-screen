@@ -46,9 +46,12 @@ nix run . -- --preview voxloom.png --page voxloom
 nix run . -- --preview gpu.png --page gpu
 nix run . -- --preview backups.png --page backups
 nix run . -- --preview services.png --page services
+nix run . -- --preview-all contact-sheet.png
+nix run . -- --check-contrast
+nix run . -- --selftest
 ```
 
-The previews use sample data. The installed service uses live data and handles UK daylight saving automatically.
+The previews use sample data. The installed service uses live data and handles UK daylight saving automatically. Continuous integration renders the contact sheet on pull requests touching the renderer, fails any text measuring below 4.5:1 contrast, and warns when the upstream design catalog moves past the commit `DESIGN.md` pins (`design-pin-check.sh`).
 
 ## System page
 

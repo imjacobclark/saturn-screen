@@ -11,7 +11,9 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -33,7 +35,7 @@ WEATHER_URL = (
     "&timezone=Europe%2FLondon&forecast_days=1"
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
-DEFAULT_PAGES = ("clock", "system", "hardware", "zfs", "network", "rebuild", "voxloom", "gpu", "backups", "services", "news")
+DEFAULT_PAGES = ("clock", "system", "history", "hardware", "zfs", "storage", "network", "rebuild", "voxloom", "gpu", "backups", "services", "news")
 # Mutated at startup from SATURN_PAGES; page_indicator and previews follow this binding.
 PAGES = list(DEFAULT_PAGES)
 PRIMARY, SECONDARY = "#f7f9ff", "#d0dced"
@@ -42,6 +44,7 @@ TRACK, HAIRLINE = "#192237", "#54637b"
 PANEL_RADIUS = 24
 PANEL_BOTTOM = 294
 CONTRAST_MIN = 4.5
+HISTORY_SAMPLES = 240  # about an hour of frames at the default rotation
 # Set only while auditing: record every text run's box and colour, and skip drawing
 # glyphs so backgrounds can be measured beneath them.
 RECORD_TEXT = False
@@ -483,6 +486,143 @@ def hardware_sensors(hwmon_root=Path("/sys/class/hwmon"), block_root=Path("/sys/
     return ranked_temps, ranked_fans, drives[:2]
 
 
+class CachedCollector:
+    """Fetch on a cooldown so slow probes never repeat within one rotation."""
+
+    def __init__(self, name, fetch, ttl, clock=time.monotonic):
+        self.name, self.fetch, self.ttl, self.clock = name, fetch, ttl, clock
+        self.value, self.fetched_at, self.lock = None, 0.0, threading.Lock()
+
+    def get(self):
+        with self.lock:
+            if self.value is not None and self.clock() - self.fetched_at < self.ttl:
+                return self.value
+            result = attempt(self.name, self.fetch)
+            self.fetched_at = self.clock()
+            if result is not None:
+                self.value = result
+            return self.value
+
+
+def parse_iostat(output):
+    """Read/write operations per second per pool from the final sample block."""
+    rates = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) == 7 and fields[3].isdigit() and fields[4].isdigit():
+            rates[fields[0]] = (int(fields[3]), int(fields[4]))
+    return rates
+
+
+def arc_stats_file(path=Path("/proc/spl/kstat/zfs/arcstats")):
+    with open(path) as file:
+        return {fields[0]: int(fields[2]) for fields in map(str.split, file)
+                if len(fields) == 3 and fields[2].isdigit()}
+
+
+def arc_hit_share(path=Path("/proc/spl/kstat/zfs/arcstats")):
+    """Share of ARC requests served from cache since boot, disk misses excluded nowhere."""
+    try:
+        stats = arc_stats_file(path)
+    except (OSError, ValueError):
+        return None
+    hits = stats.get("hits", 0) + stats.get("iohits", 0)
+    total = hits + stats.get("misses", 0)
+    if not total:
+        return None
+    return min(100, max(0, round(100 * hits / total)))
+
+
+def parse_zfs_errors(output):
+    """Pool error words from zpool status, pools with problems listed first."""
+    errors = []
+    for block in output.split("  pool: ")[1:]:
+        name = block.splitlines()[0].strip()
+        match = re.search(r"errors:\s*(.+)", block)
+        errors.append((name, match[1].strip() if match else "Unknown"))
+    return sorted(errors, key=lambda item: (item[1].startswith("No known"), item[0]))
+
+
+def parse_snapshot_lines(stdout, pool_names):
+    """First-seen creation epoch per pool; zfs list output arrives oldest first."""
+    oldest = {}
+    for line in stdout.splitlines():
+        name, _, creation = line.partition("\t")
+        dataset = name.split("@", 1)[0]
+        for pool in pool_names:
+            if pool not in oldest and dataset.startswith(pool + "/") and creation.isdigit():
+                oldest[pool] = int(creation)
+        if len(oldest) == len(pool_names):
+            break
+    return oldest
+
+
+def oldest_snapshot_ages(pool_names):
+    if not pool_names:
+        return {}
+    try:
+        result = subprocess.run(["zfs", "list", "-t", "snapshot", "-Hpo", "name,creation", "-s", "creation"],
+                                capture_output=True, text=True, timeout=8, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        logging.warning("Snapshot age query failed: %s", error)
+        return {}
+    return parse_snapshot_lines(result.stdout, pool_names)
+
+
+def snapshot_age(epoch, now):
+    """Human age of a snapshot epoch, at hours granularity under a day."""
+    days, hours = divmod(max(0, int(now.timestamp() - epoch)) // 3600, 24)
+    return f"{days}d {hours}h" if days else f"{hours}h"
+
+
+def zfs_depth_stats():
+    """Combine pool I/O rates, ARC hit share, error words and snapshot ages."""
+    names = [name for name, _, _ in (zpools() or [])]
+    try:
+        iostat = subprocess.run(["zpool", "iostat", "1", "2"], capture_output=True, text=True,
+                                timeout=8, check=True).stdout
+        rates = parse_iostat(iostat)
+    except (OSError, subprocess.SubprocessError) as error:
+        logging.warning("Pool I/O query failed: %s", error)
+        rates = {}
+    try:
+        errors = parse_zfs_errors(run_command("zpool", "status"))
+    except (OSError, subprocess.SubprocessError) as error:
+        logging.warning("Pool errors query failed: %s", error)
+        errors = []
+    return {"rates": rates, "arc": arc_hit_share(), "errors": errors,
+            "oldest": oldest_snapshot_ages(names)}
+
+
+_storage_depth = CachedCollector("Storage depth", zfs_depth_stats, 300)
+
+
+def net_bytes(path=Path("/proc/net/dev")):
+    """Cumulative receive and transmit bytes across non-loopback interfaces."""
+    totals = [0, 0]
+    try:
+        with open(path) as file:
+            for line in file.readlines()[2:]:
+                name, _, rest = line.partition(":")
+                if name.strip() == "lo":
+                    continue
+                values = rest.split()
+                if len(values) >= 16:
+                    totals[0] += int(values[0])
+                    totals[1] += int(values[8])
+    except (OSError, ValueError):
+        return None
+    return tuple(totals)
+
+
+def rate_kb(previous, current, elapsed):
+    """Total kilobytes per second between two cumulative byte-counter pairs."""
+    if previous is None or current is None or elapsed <= 0:
+        return None
+    received, transmitted = current[0] - previous[0], current[1] - previous[1]
+    return max(0, round((received + transmitted) / 1024 / elapsed))
+
+
 @lru_cache(maxsize=1)
 def background():
     image = Image.new("RGB", (WIDTH, HEIGHT))
@@ -595,6 +735,27 @@ def gauge(draw, box, used, colour=None):
     if filled:
         draw.rounded_rectangle((left, top, left + filled, bottom),
                                radius=min(height // 2, filled // 2), fill=colour or usage_colour(used))
+
+
+def chart_points(box, series, peak):
+    """Map one series onto a chart box: newest sample at the right edge, scaled to peak."""
+    left, top, right, bottom = box
+    if not series:
+        return []
+    span = max(1, bottom - top - 4)
+    step = (right - left) / max(1, len(series) - 1)
+    return [(right - (len(series) - 1 - index) * step,
+             bottom - max(1, round(span * value / peak))) for index, value in enumerate(series)]
+
+
+def sparkline(draw, box, series_list, colours):
+    """Static polylines over a quiet baseline; no motion, newest reading at the right."""
+    peak = max((value for series in series_list for value in series), default=0) or 1
+    draw.line((box[0], box[3], box[2], box[3]), fill=HAIRLINE)
+    for series, colour in zip(series_list, colours):
+        points = chart_points(box, series, peak)
+        if len(points) > 1:
+            draw.line(points, fill=colour, width=2, joint="curve")
 
 
 def render_system(now, cpu, memory, cpu_temp, p100_temp):
@@ -874,6 +1035,69 @@ def render_network(now, status):
     return image.convert("RGB")
 
 
+def render_history(now, history):
+    """Three quiet trend rows: label, dominant current value, static polyline."""
+    image, draw = canvas((18, 56, 462, PANEL_BOTTOM))
+    header(draw, "History", now)
+    page_indicator(draw, "history")
+    sections = (("CPU load", (history["cpu"],), "%"),
+                ("Memory", (history["mem"],), "%"),
+                ("Network throughput", (history["net"],), " kB/s"))
+    if not any(group[0] for _, group, _ in sections):
+        text(draw, (38, 76), "Collecting samples — charts appear after the first rotation", 19, SECONDARY, width=404)
+        return image.convert("RGB")
+    for i, (label, series_groups, unit) in enumerate(sections):
+        top = 56 + i * 79
+        if i:
+            draw.line((38, top, 442, top), fill=HAIRLINE)
+        text(draw, (38, top + 6), label, 18, SECONDARY, 550)
+        latest = series_groups[0][-1] if series_groups[0] else None
+        text(draw, (442, top + 4), "—" if latest is None else f"{latest}{unit}",
+             25, PRIMARY, 550, anchor="ra", width=180)
+        sparkline(draw, (38, top + 32, 330, top + 68), series_groups, (NORMAL,))
+    return image.convert("RGB")
+
+
+def render_storage(now, depth):
+    image, draw = canvas((18, 56, 462, 170), (18, 182, 462, PANEL_BOTTOM))
+    header(draw, "Storage detail", now)
+    page_indicator(draw, "storage")
+    if depth is None:
+        text(draw, (38, 76), "Storage detail unavailable", 19, SECONDARY)
+        return image.convert("RGB")
+    text(draw, (38, 58), "Pool I/O per second", 18, SECONDARY)
+    rates = sorted(depth["rates"].items())[:3]
+    for i, (name, io) in enumerate(rates):
+        y = 82 + i * 22
+        if i:
+            draw.line((38, y - 4, 442, y - 4), fill=HAIRLINE)
+        text(draw, (38, y), name, 19, PRIMARY, 550, width=170)
+        text(draw, (442, y), f"{io[0]} / {io[1]}", 20, PRIMARY, 550, anchor="ra", width=140)
+    if len(depth["rates"]) > 3:
+        text(draw, (38, 148), f"+{len(depth['rates']) - 3} more pools", 18, SECONDARY)
+    epochs = depth["oldest"]
+    if epochs:
+        pool, epoch = min(epochs.items(), key=lambda item: item[1])
+        age_text = f"{snapshot_age(epoch, now)} ({pool})"
+    else:
+        age_text = "—"
+    errors = depth["errors"]
+    healthy = all(word.startswith("No known") for _, word in errors) if errors else None
+    faulty = next((word for _, word in errors if not word.startswith("No known")), None)
+    arc = depth["arc"]
+    rows = (("ARC hits since boot", "—" if arc is None else f"{arc}%", NORMAL if arc is not None else SECONDARY),
+            ("Data errors", "—" if healthy is None else ("No known data errors" if healthy else faulty),
+             SECONDARY if healthy is not False else CRITICAL),
+            ("Oldest snapshot", age_text, PRIMARY))
+    for i, (label, value, colour) in enumerate(rows):
+        y = 194 + i * 32
+        if i:
+            draw.line((38, y - 8, 442, y - 8), fill=HAIRLINE)
+        text(draw, (38, y), label, 18, SECONDARY, width=200)
+        text(draw, (442, y - 1), value, 19, colour, 550, anchor="ra", width=220)
+    return image.convert("RGB")
+
+
 def render_clock(now, forecast=None, updated=None):
     """Draw the clock. Pass `updated`, when the weather was fetched, only if it is out of date."""
     image, draw = canvas((18, 174, 462, PANEL_BOTTOM))
@@ -1089,6 +1313,10 @@ def frame_for(page, now, state, cfg):
         return render_rebuild(now, attempt("Configuration age", config_freshness))
     if page == "network":
         return render_network(now, attempt("Network status", network_status))
+    if page == "storage":
+        return render_storage(now, _storage_depth.get())
+    if page == "history":
+        return render_history(now, state["history"])
     source = state["sources"]["weather"]
     return render_clock(now, source["value"], source["updated"] if source["stale"] else None)
 
@@ -1132,6 +1360,19 @@ def sample_frame(page, now):
     if page == "network":
         return render_network(now, {"latencies": [24, None], "rtt": 24, "dns": 11,
                                     "links": [("enp5s0", "up", "192.168.1.50"), ("wlan0", "down", None)]})
+    if page == "history":
+        def wave(base, swing, phase):
+            return [round(base + swing * math.sin(i / 4 + phase) + (i * 13) % 5) for i in range(24)]
+        return render_history(now, {"cpu": wave(34, 12, 0.0), "mem": wave(48, 6, 1.3),
+                                    "net": wave(320, 180, 2.1)})
+    if page == "storage":
+        return render_storage(now, {
+            "rates": {"iapetus": (0, 0), "rhea": (0, 1), "saturn": (20, 179), "titan": (79, 82)},
+            "arc": 97,
+            "errors": [(name, "No known data errors")
+                       for name in ("iapetus", "rhea", "saturn", "titan")],
+            "oldest": {"rhea": int((now - timedelta(days=78, hours=3)).timestamp()),
+                       "saturn": int((now - timedelta(days=12, hours=4)).timestamp())}})
     if page == "clock":
         return render_clock(now, (8, 2, True, 10, 4))
     raise ValueError(f"unknown page {page}")
@@ -1313,6 +1554,55 @@ def selftest():
         check("sensor drives parsed", drives == [("sda", "Test Disk 1TB")])
     check("closed port unreachable", tcp_latency("127.0.0.1", 1, timeout=0.3) is None)
 
+    # Storage parsers against captured real-world shapes, chart maths and cache rules.
+    fixture = ("iapetus     1.13T   694G      0      0    784   306K\n"
+               "rhea        24.6M   318G      0      1    471  11.5K\n"
+               "----------  -----  -----  -----  -----  -----  -----\n"
+               "iapetus     1.13T   694G      3      7    880   310K\n"
+               "rhea        24.6M   318G      1      2    475  11.6K\n")
+    check("iostat last sample wins", parse_iostat(fixture) == {"iapetus": (3, 7), "rhea": (1, 2)})
+    status_fixture = ("  pool: alpha\n    state: Online\nerrors: No known data errors\n"
+                      "  pool: beta\n    state: Online\nerrors: Found 2 data errors\n")
+    parsed_errors = parse_zfs_errors(status_fixture)
+    check("error words parsed", dict(parsed_errors)["beta"] == "Found 2 data errors")
+    check("problem pools first", parsed_errors[0][0] == "beta")
+    snaps = "rhea/secure@a\t1791758026\nsaturn/root@b\t1800000000\nrhea/other@c\t1799000000\n"
+    check("snapshot ages first-seen", parse_snapshot_lines(snaps, ["saturn", "rhea"])
+          == {"rhea": 1791758026, "saturn": 1800000000})
+    reference = datetime(2027, 1, 1, 12, 0, tzinfo=LONDON)
+    check("snapshot age days", snapshot_age(int(reference.timestamp()) - (12 * 86400 + 4 * 3600), reference) == "12d 4h")
+    check("snapshot age hours", snapshot_age(int(reference.timestamp()) - 3 * 3600, reference) == "3h")
+    check("chart endpoints", chart_points((0, 0, 100, 20), [0, 10], 10) == [(0, 19), (100, 4)])
+    check("rate kilobytes", rate_kb((0, 0), (5120, 5120), 10) == 1)
+    check("rate needs history", rate_kb(None, (1, 1), 1) is None)
+    with tempfile.TemporaryDirectory() as tmp:
+        arc_file = Path(tmp) / "arcstats"
+        arc_file.write_text("name                            type data\n"
+                            "hits                            4    12710342172\n"
+                            "iohits                          4    36040301\n"
+                            "misses                          4    342662485\n")
+        check("arc hit share", arc_hit_share(arc_file) == 97)
+        dev = Path(tmp) / "netdev"
+        dev.write_text("Inter-Remove|  M\n  fa  ce |bytes...\n"
+                       " lo:   0 0 0 0 0 0 0 0     0 0 0 0 0 0 0 0\n"
+                       " eth0: 1234 5 0 0 0 0 0 0 4321 6 0 0 0 0 0 0\n")
+        check("net bytes skip loopback", net_bytes(dev) == (1234, 4321))
+    calls, clock = [], [0.0]
+    outcomes = [None, None, "fresh", "updated"]
+    def scripted():
+        calls.append(clock[0])
+        return outcomes[len(calls) - 1]
+    collector = CachedCollector("Probe", scripted, 300, clock=lambda: clock[0])
+    check("collector miss stays none", collector.get() is None)
+    clock[0] = 10.0
+    check("collector retries while empty", collector.get() is None)
+    clock[0] = 400.0
+    check("collector stores success", collector.get() == "fresh")
+    clock[0] = 500.0
+    check("collector serves cached", collector.get() == "fresh" and len(calls) == 3)
+    clock[0] = 800.0
+    check("collector refreshes past ttl", collector.get() == "updated" and len(calls) == 4)
+
     check("sample contrast audit", check_contrast())
 
     if failures:
@@ -1321,6 +1611,25 @@ def selftest():
         return False
     print("All self-test checks passed.")
     return True
+
+
+def append_history(state):
+    """Sample chart series once per drawn frame, so windows span rotations, not ticks."""
+    history = state["history"]
+    ticks = cpu_times()
+    percent = cpu_percent(state["hist_cpu"], ticks)
+    state["hist_cpu"] = ticks
+    if percent is not None:
+        history["cpu"].append(percent)
+    memory = memory_percent()
+    if memory is not None:
+        history["mem"].append(memory)
+    links = net_bytes()
+    mono = time.monotonic()
+    rate = rate_kb(state["hist_net"], links, mono - state["hist_net_at"])
+    state["hist_net"], state["hist_net_at"] = links, mono
+    if rate is not None:
+        history["net"].append(rate)
 
 
 def run(args):
@@ -1339,7 +1648,11 @@ def run(args):
                          "news": make_source("News", news, 900)},
              "cpu_before": ticks, "cpu_after": ticks,
              "position": 0, "sticky": None, "due": time.monotonic(),
-             "minute": None, "force": True, "signal": None, "blackout": False}
+             "minute": None, "force": True, "signal": None, "blackout": False,
+             "hist_cpu": ticks, "hist_net": None, "hist_net_at": time.monotonic(),
+             "history": {"cpu": deque(maxlen=HISTORY_SAMPLES),
+                         "mem": deque(maxlen=HISTORY_SAMPLES),
+                         "net": deque(maxlen=HISTORY_SAMPLES)}}
     install_signals(state)
     with serial.Serial(args.device, 115200, timeout=2, write_timeout=10,
                        rtscts=True, exclusive=True) as port:
@@ -1403,6 +1716,7 @@ def run(args):
                 page = state["sticky"] or pages[state["position"] % len(pages)]
             send_frame(port, frame_for(page, now, state, cfg))
             logging.info("Sent %s page for %s", page, now.strftime("%H:%M"))
+            append_history(state)
 
 
 def main():

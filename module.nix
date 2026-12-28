@@ -21,8 +21,8 @@ in {
       description = "Seconds to show each dashboard page before switching.";
     };
     pages = lib.mkOption {
-      type = lib.types.listOf (lib.types.enum [ "clock" "system" "hardware" "zfs" "network" "rebuild" "voxloom" "gpu" "backups" "services" "news" ]);
-      default = [ "clock" "system" "hardware" "zfs" "network" "rebuild" "voxloom" "gpu" "backups" "services" "news" ];
+      type = lib.types.listOf (lib.types.enum [ "clock" "system" "history" "hardware" "zfs" "storage" "network" "rebuild" "voxloom" "gpu" "backups" "services" "news" ]);
+      default = [ "clock" "system" "history" "hardware" "zfs" "storage" "network" "rebuild" "voxloom" "gpu" "backups" "services" "news" ];
       description = "Pages to rotate through, in order.";
     };
     jumpToIssues = lib.mkOption {

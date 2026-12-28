@@ -46,6 +46,7 @@ Every surface names the component it translates, so reviews check intent as well
 | Carousel marks | Page controls | One mark per enabled page; the active mark changes shape and brightness |
 | Clock weather context | Widgets and complications spirit | Glanceable surroundings for the dominant clock figure |
 | CPU, memory, VRAM and pool fills | Gauges | Fill proportional to usage, thresholds chosen by meaning (80 %, 90 %) |
+| Trend sparklines | Charts | Static polylines, newest reading at the right edge, current value dominant beside the chart |
 | Headlines, services, backups, jobs | Lists and tables | At most three rows per panel, split by a hairline |
 | Night blackout | *(device state, not UI)* | Recorded in the deviations register |
 

@@ -4,8 +4,10 @@ A 480 × 320 landscape desk display with a London-local 24-hour clock and live w
 
 - **Clock**: time, date, and weather.
 - **System**: CPU and memory use, CPU package temperature, and Tesla P100 temperature.
+- **History**: hour-long static sparklines of CPU load, memory and network throughput, with the current value dominant beside each chart.
 - **Hardware**: kernel-visible sensor temperatures, fan speeds and drive models. SMART health needs privileges the service deliberately lacks, so it is intentionally absent.
 - **ZFS**: health, used space and free space for up to four pools.
+- **Storage detail**: pool read/write operations per second, ARC hit share since boot, data-error words and oldest snapshot ages.
 - **Network**: internet and DNS latency in milliseconds with reachable words, plus interface states and addresses.
 - **Configuration**: days since activation, and whether boot matches the running configuration or a reboot applies a new kernel.
 - **Voxloom**: queue totals, active titles, current workflow stage, and reported generation progress and device.
@@ -26,7 +28,7 @@ services.saturn-screen = {
   brightness = 75;
   reverse = false;
   rotateSeconds = 15; # time on each page
-  pages = [ "clock" "system" "zfs" "voxloom" "gpu" "backups" "services" "news" ];
+  # pages = [ "clock" "system" "zfs" ... ];  # choose and order the rotation; thirteen by default
   jumpToIssues = true; # hold a page while something needs attention
   quietHours = {
     enable = true; # display fully off overnight
@@ -49,6 +51,8 @@ nix run . -- --preview voxloom.png --page voxloom
 nix run . -- --preview gpu.png --page gpu
 nix run . -- --preview backups.png --page backups
 nix run . -- --preview services.png --page services
+nix run . -- --preview history.png --page history
+nix run . -- --preview storage.png --page storage
 nix run . -- --preview hardware.png --page hardware
 nix run . -- --preview network.png --page network
 nix run . -- --preview rebuild.png --page rebuild

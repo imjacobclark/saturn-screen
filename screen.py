@@ -20,7 +20,8 @@ from functools import lru_cache
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
@@ -40,7 +41,7 @@ AQI_URL = (
     "&current=european_aqi&timezone=Europe%2FLondon"
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
-DEFAULT_PAGES = ("clock", "system", "history", "hardware", "zfs", "storage", "network", "rebuild", "voxloom", "gpu", "backups", "services", "news")
+DEFAULT_PAGES = ("clock", "system", "history", "hardware", "zfs", "storage", "markets", "network", "rebuild", "voxloom", "gpu", "backups", "services", "news")
 # Mutated at startup from SATURN_PAGES; page_indicator and previews follow this binding.
 PAGES = list(DEFAULT_PAGES)
 PRIMARY, SECONDARY = "#f7f9ff", "#d0dced"
@@ -720,6 +721,41 @@ def zfs_depth_stats():
 _storage_depth = CachedCollector("Storage depth", zfs_depth_stats, 300)
 
 
+MARKET_INSTRUMENTS = (("SPY", "SPY", 2), ("FTSE 100", "^FTSE", 2), ("GBP/USD", "GBPUSD=X", 4))
+MARKET_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1mo&interval=1d"
+
+
+def parse_market_close(payload):
+    """Latest close, day-over-close change percent and the month of closes."""
+    result = payload["chart"]["result"][0]
+    closes = [value for value in result["indicators"]["quote"][0]["close"] if value is not None]
+    if not closes:
+        raise ValueError("no closes in response")
+    change = None if len(closes) < 2 else round(100 * (closes[-1] - closes[-2]) / closes[-2], 2)
+    return closes[-1], change, closes
+
+
+def market_quote(symbol):
+    # Yahoo's chart endpoint rejects the default python agent; identify courteously.
+    # Symbols are percent-encoded: '^' and '=' are not safe in the path segment.
+    request = Request(MARKET_URL.format(quote(symbol, safe="")),
+                      headers={"User-Agent": "saturn-screen desk display"})
+    with urlopen(request, timeout=8) as response:
+        payload = json.load(response)
+    value, change, series = parse_market_close(payload)
+    return {"value": value, "change": change, "series": series}
+
+
+def market_quotes():
+    """One entry per instrument; a failed symbol leaves its row dashed without sinking others."""
+    quotes = [attempt(f"Market {symbol}", lambda symbol=symbol: market_quote(symbol))
+              for _label, symbol, _decimals in MARKET_INSTRUMENTS]
+    return {"quotes": quotes, "fetched": datetime.now(LONDON).isoformat(timespec="seconds")}
+
+
+_markets = CachedCollector("Markets", market_quotes, 900)
+
+
 def net_bytes(path=Path("/proc/net/dev")):
     """Cumulative receive and transmit bytes across non-loopback interfaces."""
     totals = [0, 0]
@@ -875,23 +911,25 @@ def gauge(draw, box, used, colour=None):
                                radius=min(height // 2, filled // 2), fill=colour or usage_colour(used))
 
 
-def chart_points(box, series, peak):
-    """Map one series onto a chart box: newest sample at the right edge, scaled to peak."""
+def chart_points(box, series, low, high):
+    """Map one series onto a chart box: newest sample at the right edge, scaled across its own range."""
     left, top, right, bottom = box
     if not series:
         return []
     span = max(1, bottom - top - 4)
     step = (right - left) / max(1, len(series) - 1)
+    reach = max(1e-9, high - low)
     return [(right - (len(series) - 1 - index) * step,
-             bottom - max(1, round(span * value / peak))) for index, value in enumerate(series)]
+             bottom - max(1, round(span * (value - low) / reach))) for index, value in enumerate(series)]
 
 
 def sparkline(draw, box, series_list, colours):
     """Static polylines over a quiet baseline; no motion, newest reading at the right."""
-    peak = max((value for series in series_list for value in series), default=0) or 1
+    values = [value for series in series_list for value in series]
+    low, high = min(values, default=0), max(values, default=0)
     draw.line((box[0], box[3], box[2], box[3]), fill=HAIRLINE)
     for series, colour in zip(series_list, colours):
-        points = chart_points(box, series, peak)
+        points = chart_points(box, series, low, high)
         if len(points) > 1:
             draw.line(points, fill=colour, width=2, joint="curve")
 
@@ -1208,6 +1246,38 @@ def render_network(now, status):
             draw.line((38, y, 442, y), fill=HAIRLINE)
         text(draw, (38, y + 3), f"{name} · {state.capitalize()}", 19, PRIMARY, 550, width=250)
         text(draw, (442, y + 4), address or "—", 18, SECONDARY, anchor="ra", width=160)
+    return image.convert("RGB")
+
+
+def render_market(now, quotes):
+    image, draw = canvas((18, 56, 462, PANEL_BOTTOM))
+    fetched = None
+    try:
+        fetched = datetime.fromisoformat(quotes["fetched"]) if quotes else None
+    except (KeyError, ValueError, TypeError):
+        fetched = None
+    # Quotes are point-in-time by nature, so the fetch time always shows.
+    header(draw, "Markets", now, fetched)
+    page_indicator(draw, "markets")
+    entries = (quotes or {}).get("quotes") or [None] * 3
+    if any(entry and entry["value"] is not None for entry in entries):
+        # Beside the header stamp rather than on it: the stamp owns the corner.
+        text(draw, (300, 24), "Yahoo Finance", 19, SECONDARY, 500, anchor="ra")
+    for i, ((label, _symbol, decimals), entry) in enumerate(zip(MARKET_INSTRUMENTS, entries)):
+        top = 56 + i * 79
+        if i:
+            draw.line((38, top, 442, top), fill=HAIRLINE)
+        text(draw, (38, top + 6), label, 18, SECONDARY, 550)
+        if entry is None or entry["value"] is None:
+            text(draw, (442, top + 8), "—", 25, SECONDARY, 550, anchor="ra", width=150)
+            continue
+        sparkline(draw, (38, top + 26, 280, top + 66), (entry["series"],), (NORMAL,))
+        text(draw, (442, top + 8), f"{entry['value']:.{decimals}f}", 25, PRIMARY, 550, anchor="ra", width=150)
+        change = entry["change"]
+        colour = SECONDARY if change is None else NORMAL if change > 0 else CRITICAL if change < 0 else SECONDARY
+        text(draw, (442, top + 38), "—" if change is None else f"{change:+.2f}%", 18, colour, 550, anchor="ra", width=150)
+    if not any(entry and entry["value"] is not None for entry in entries):
+        text(draw, (38, 76), "Quotes unavailable", 19, SECONDARY)
     return image.convert("RGB")
 
 
@@ -1605,6 +1675,8 @@ def frame_for(page, now, state, cfg):
         return render_network(now, _network_cache.get())
     if page == "storage":
         return render_storage(now, _storage_depth.get())
+    if page == "markets":
+        return render_market(now, _markets.get())
     if page == "history":
         return render_history(now, state["history"])
     source = state["sources"]["weather"]
@@ -1675,6 +1747,17 @@ def sample_frame(page, now):
                        for name in ("iapetus", "rhea", "saturn", "titan")],
             "oldest": {"rhea": int((now - timedelta(days=78, hours=3)).timestamp()),
                        "saturn": int((now - timedelta(days=12, hours=4)).timestamp())}})
+    if page == "markets":
+        def market_wave(base, swing, phase):
+            return [round(base + swing * math.sin(i / 3 + phase), 4) for i in range(22)]
+        def market_entry(base, swing, phase):
+            series = market_wave(base, swing, phase)
+            return {"value": series[-1],
+                    "change": round(100 * (series[-1] - series[-2]) / series[-2], 2),
+                    "series": series}
+        return render_market(now, {
+            "quotes": [market_entry(580, 6, 0.3), market_entry(8200, 90, 1.1), market_entry(0.743, 0.012, 2.2)],
+            "fetched": now.isoformat(timespec="seconds")})
     if page == "clock":
         return render_clock(now, {"temp": 8, "code": 2, "day": True, "high": 10, "low": 4,
                                   "uv": 2, "sunrise": "08:31", "sunset": "15:58",
@@ -1879,7 +1962,8 @@ def selftest():
     reference = datetime(2027, 1, 1, 12, 0, tzinfo=LONDON)
     check("snapshot age days", snapshot_age(int(reference.timestamp()) - (12 * 86400 + 4 * 3600), reference) == "12d 4h")
     check("snapshot age hours", snapshot_age(int(reference.timestamp()) - 3 * 3600, reference) == "3h")
-    check("chart endpoints", chart_points((0, 0, 100, 20), [0, 10], 10) == [(0, 19), (100, 4)])
+    check("chart endpoints", chart_points((0, 0, 100, 20), [0, 10], 0, 10) == [(0, 19), (100, 4)])
+    check("chart flat stays low", chart_points((0, 0, 100, 20), [5, 5], 5, 5) == [(0, 19), (100, 19)])
     check("rate kilobytes", rate_kb((0, 0), (5120, 5120), 10) == 1)
     check("rate needs history", rate_kb(None, (1, 1), 1) is None)
     with tempfile.TemporaryDirectory() as tmp:
@@ -1950,6 +2034,18 @@ def selftest():
     set_theme("ember")
     check("theme switch binds", THEME is THEMES["ember"] and background() is not None)
     set_theme("midnight")
+
+    # Market payload parsing against the Yahoo shape, nulls and short series included.
+    value, change, series = parse_market_close({"chart": {"result": [{"indicators": {"quote": [{"close": [100.0, None, 102.5, 101.25]}]}}]}})
+    check("market parses closes", (value, series) == (101.25, [100.0, 102.5, 101.25]))
+    check("market change maths", change == -1.22)
+    single = parse_market_close({"chart": {"result": [{"indicators": {"quote": [{"close": [50.0, None]}]}}]}})
+    check("market single close has no change", single[1] is None)
+    try:
+        parse_market_close({"chart": {"result": [{"indicators": {"quote": [{"close": [None]}]}}]}})
+        check("market empty raises", False)
+    except ValueError:
+        check("market empty raises", True)
 
     check("sample contrast audit", check_contrast())
 

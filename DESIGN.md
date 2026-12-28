@@ -47,6 +47,7 @@ Every surface names the component it translates, so reviews check intent as well
 | Clock weather context | Widgets and complications spirit | Glanceable surroundings for the dominant clock figure |
 | CPU, memory, VRAM and pool fills | Gauges | Fill proportional to usage, thresholds chosen by meaning (80 %, 90 %) |
 | Trend sparklines | Charts | Static polylines, newest reading at the right edge, current value dominant beside the chart |
+| Market quotes | Charts and Lists-and-tables | One row per instrument: label, static closing polyline, dominant price with signed change beside it |
 | Headlines, services, backups, jobs | Lists and tables | At most three rows per panel, split by a hairline |
 | Webhook alerts | Alerts — translated | Persistent card above the headlines with plain-text source credit; a passive display cannot dismiss a modal |
 | Night blackout | *(device state, not UI)* | Recorded in the deviations register |

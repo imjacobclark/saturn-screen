@@ -1,6 +1,6 @@
 # Saturn Screen
 
-A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between its enabled pages (eleven by default):
+A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between its enabled pages (fourteen by default):
 
 - **Clock**: time, date, and weather with air quality, UV index, sunset and moon phase.
 - **System**: CPU and memory use, CPU package temperature, and Tesla P100 temperature.
@@ -8,6 +8,7 @@ A 480 × 320 landscape desk display with a London-local 24-hour clock and live w
 - **Hardware**: kernel-visible sensor temperatures, fan speeds and drive models. SMART health needs privileges the service deliberately lacks, so it is intentionally absent.
 - **ZFS**: health, used space and free space for up to four pools.
 - **Storage detail**: pool read/write operations per second, ARC hit share since boot, data-error words and oldest snapshot ages.
+- **Markets**: thirty-day closing charts for SPY, FTSE 100 and GBP/USD, each with the latest price dominant and the day-over-close change beneath it.
 - **Network**: internet and DNS latency in milliseconds with reachable words, plus interface states and addresses.
 - **Configuration**: days since activation, and whether boot matches the running configuration or a reboot applies a new kernel.
 - **Voxloom**: queue totals, active titles, retry counts, determinate progress bars with estimated finish times, and reported devices.
@@ -28,7 +29,7 @@ services.saturn-screen = {
   brightness = 75;
   reverse = false;
   rotateSeconds = 15; # time on each page
-  # pages = [ "clock" "system" "zfs" ... ];  # choose and order the rotation; thirteen by default
+  # pages = [ "clock" "system" "zfs" ... ];  # choose and order the rotation; fourteen by default
   jumpToIssues = true; # hold a page while something needs attention
   quietHours = {
     enable = true; # display fully off overnight
@@ -55,6 +56,7 @@ nix run . -- --preview backups.png --page backups
 nix run . -- --preview services.png --page services
 nix run . -- --preview history.png --page history
 nix run . -- --preview storage.png --page storage
+nix run . -- --preview markets.png --page markets
 nix run . -- --preview hardware.png --page hardware
 nix run . -- --preview network.png --page network
 nix run . -- --preview rebuild.png --page rebuild

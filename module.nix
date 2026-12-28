@@ -121,18 +121,23 @@ in {
       description = "Display names mapped to a backup unit, or to { unit, staleAfterHours } for staleness judgement (up to three).";
     };
   };
-  assertions = [
+  config = lib.mkMerge [
+    # Assertions live inside config: NixOS declares them as an option, and modules
+    # with an explicit config attribute must not introduce stray top-level ones.
     {
-      assertion = cfg.pages != [ ] && lib.length (lib.unique cfg.pages) == lib.length cfg.pages;
-      message = "services.saturn-screen.pages must be a non-empty list of distinct pages.";
+      assertions = [
+        {
+          assertion = cfg.pages != [ ] && lib.length (lib.unique cfg.pages) == lib.length cfg.pages;
+          message = "services.saturn-screen.pages must be a non-empty list of distinct pages.";
+        }
+        {
+          assertion = builtins.match "[0-1][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]" cfg.quietHours.start != null
+            && builtins.match "[0-1][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]" cfg.quietHours.end != null;
+          message = "services.saturn-screen.quietHours start and end must be valid HH:MM times.";
+        }
+      ];
     }
-    {
-      assertion = builtins.match "[0-1][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]" cfg.quietHours.start != null
-        && builtins.match "[0-1][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]" cfg.quietHours.end != null;
-      message = "services.saturn-screen.quietHours start and end must be valid HH:MM times.";
-    }
-  ];
-  config = lib.mkIf cfg.enable {
+    (lib.mkIf cfg.enable {
     boot.kernelModules = [ "cdc_acm" ];
     users.groups.saturn-screen = { };
     users.users.saturn-screen = {
@@ -176,5 +181,6 @@ in {
         ProtectHome = true;
       };
     };
-  };
+    })
+  ];
 }

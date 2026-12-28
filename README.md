@@ -1,6 +1,6 @@
 # Saturn Screen
 
-A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between eight pages:
+A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between its enabled pages (eight by default):
 
 - **Clock**: time, date, and weather.
 - **System**: CPU and memory use, CPU package temperature, and Tesla P100 temperature.
@@ -23,10 +23,17 @@ services.saturn-screen = {
   brightness = 75;
   reverse = false;
   rotateSeconds = 15; # time on each page
+  pages = [ "clock" "system" "zfs" "voxloom" "gpu" "backups" "services" "news" ];
+  jumpToIssues = true; # hold a page while something needs attention
+  quietHours = {
+    enable = true; # display fully off overnight
+    start = "23:00";
+    end = "05:00";
+  };
 };
 ```
 
-Rebuild with `sudo nixos-rebuild switch --flake .#YOUR_HOST`. The service starts at boot, reconnects after unplugging, and updates weather every ten minutes. It uses Open-Meteo without an API key and keeps the last available observation if the network fails.
+Rebuild with `sudo nixos-rebuild switch --flake .#YOUR_HOST`. The service starts at boot, reconnects after unplugging, and updates weather every ten minutes. It uses Open-Meteo without an API key and keeps the last available observation if the network fails. Send it `SIGUSR1` or `SIGUSR2` (`systemctl kill -s USR1 saturn-screen.service`) to step to the next or previous page at any time.
 
 ## Preview
 

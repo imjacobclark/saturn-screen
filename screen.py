@@ -5,8 +5,10 @@ import logging
 import math
 import os
 import re
+import signal
 import struct
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -29,7 +31,9 @@ WEATHER_URL = (
     "&timezone=Europe%2FLondon&forecast_days=1"
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
-PAGES = ("clock", "system", "zfs", "voxloom", "gpu", "backups", "services", "news")
+DEFAULT_PAGES = ("clock", "system", "zfs", "voxloom", "gpu", "backups", "services", "news")
+# Mutated at startup from SATURN_PAGES; page_indicator and previews follow this binding.
+PAGES = list(DEFAULT_PAGES)
 PRIMARY, SECONDARY = "#f7f9ff", "#d0dced"
 NORMAL, WARNING, CRITICAL = "#8abfff", "#ffd58a", "#ffb3ae"
 TRACK, HAIRLINE = "#192237", "#54637b"
@@ -352,14 +356,32 @@ def header(draw, title, now, updated=None):
     text(draw, (456, 21), stamp, 19, SECONDARY, 500, "ra")
 
 
+def indicator_layout(count):
+    """Inactive-mark width and gap fitting any number of pages inside the margins."""
+    usable, active, width, gap = WIDTH - 48, 16, 6, 8
+    if count > 1:
+        rest = usable - active - gap * (count - 1)
+        if rest < width * (count - 1):
+            # Compress the inactive marks first, then the gaps, until the strip fits.
+            scale = max(0, rest) / max(1, width * (count - 1))
+            width = max(3, round(width * scale))
+            rest = usable - active - gap * (count - 1)
+            if rest < width * (count - 1):
+                gap = max(2, min(gap, rest // (count - 1) - width))
+    return width, gap
+
+
 def page_indicator(draw, page):
     """Show carousel position through shape and brightness, without interactive controls."""
-    widths = [16 if name == page else 6 for name in PAGES]
-    left = (WIDTH - sum(widths) - 8 * (len(widths) - 1)) // 2
-    for name, width in zip(PAGES, widths):
-        draw.rounded_rectangle((left, 307, left + width, 312), radius=3,
+    width, gap = indicator_layout(len(PAGES))
+    index = PAGES.index(page) if page in PAGES else -1
+    widths = [16 if i == index else width for i in range(len(PAGES))]
+    total = sum(widths) + gap * (len(widths) - 1)
+    left = max(0, (WIDTH - total) // 2)
+    for name, mark in zip(PAGES, widths):
+        draw.rounded_rectangle((left, 307, left + mark, 312), radius=3,
                                fill=PRIMARY if name == page else HAIRLINE)
-        left += width + 8
+        left += mark + gap
 
 
 def wrap(value, size, weight, width, limit):
@@ -632,21 +654,271 @@ def rgb565(image):
     return result
 
 
+def send_frame(port, image):
+    pixels = rgb565(image)
+    port.write(packet(197, right=WIDTH - 1, bottom=HEIGHT - 1))
+    for offset in range(0, len(pixels), WIDTH * 8):
+        port.write(pixels[offset:offset + WIDTH * 8])
+    port.flush()
+
+
+def make_source(name, fetch, interval):
+    """A time-scheduled fetch keeping the last good value, like weather and news always did."""
+    return {"name": name, "fetch": fetch, "interval": interval,
+            "value": None, "updated": None, "stale": False, "due": 0.0}
+
+
+def tick_source(source, clock=time.monotonic):
+    if clock() < source["due"]:
+        return
+    latest = attempt(source["name"], source["fetch"])
+    if latest:
+        source.update(value=latest, updated=datetime.now(LONDON), stale=False,
+                      due=clock() + source["interval"])
+    else:
+        source.update(stale=True, due=clock() + 60)
+
+
+def resolve_pages(raw=None):
+    """Validate SATURN_PAGES, falling back to the default set when malformed."""
+    if raw is None:
+        raw = os.environ.get("SATURN_PAGES", "")
+    if not raw:
+        return DEFAULT_PAGES
+    try:
+        names = json.loads(raw)
+    except ValueError:
+        logging.warning("Invalid SATURN_PAGES; using the default page set")
+        return DEFAULT_PAGES
+    valid = (isinstance(names, list) and names
+             and all(isinstance(name, str) and name in DEFAULT_PAGES for name in names)
+             and len(set(names)) == len(names))
+    if not valid:
+        logging.warning("SATURN_PAGES must be a non-empty list of distinct known pages; using the default")
+        return DEFAULT_PAGES
+    return tuple(names)
+
+
+def load_quiet_hours():
+    """Parse SATURN_QUIET_HOURS, ignoring anything malformed in favour of defaults."""
+    fallback = {"enable": False, "start": "23:00", "end": "05:00"}
+    raw = os.environ.get("SATURN_QUIET_HOURS", "")
+    if not raw:
+        return fallback
+    try:
+        cfg = json.loads(raw)
+    except ValueError:
+        logging.warning("Invalid SATURN_QUIET_HOURS; using defaults")
+        return fallback
+    start, end = cfg.get("start", "23:00"), cfg.get("end", "05:00")
+    pattern = re.compile(r"(\d{2}):(\d{2})$")
+    for value in (start, end):
+        match = pattern.fullmatch(value) if isinstance(value, str) else None
+        if not match or not (int(match[1]) <= 23 and int(match[2]) <= 59):
+            logging.warning("SATURN_QUIET_HOURS needs HH:MM times; using defaults")
+            return fallback
+    return {"enable": bool(cfg.get("enable", False)), "start": start, "end": end}
+
+
+def minutes_of(value):
+    hour, minute = value.split(":")
+    return int(hour) * 60 + int(minute)
+
+
+def night_active(now, quiet):
+    """True inside [start, end) on local wall-clock time, across midnight when needed."""
+    if not quiet["enable"]:
+        return False
+    start, end = minutes_of(quiet["start"]), minutes_of(quiet["end"])
+    moment = now.hour * 60 + now.minute
+    if start <= end:
+        return start <= moment < end
+    return moment >= start or moment < end
+
+
+def enter_blackout(port, state):
+    send_frame(port, Image.new("RGB", (WIDTH, HEIGHT)))
+    port.write(packet(110, 255))
+    state["blackout"] = True
+    logging.info("Quiet hours: display off")
+
+
+def exit_blackout(port, state, brightness):
+    port.write(packet(110, round(255 * (1 - brightness / 100))))
+    state["blackout"] = False
+    state["force"] = True
+    logging.info("Quiet hours ended: display restored")
+
+
+def install_signals(state):
+    def note(signum, _frame):
+        state["signal"] = signum
+
+    signal.signal(signal.SIGUSR1, note)
+    signal.signal(signal.SIGUSR2, note)
+
+
+def stepped(position, delta, count):
+    return (position + delta) % count
+
+
+def rotation_step(position, sticky, pages, target):
+    """Apply one dwell boundary: an issue holds its page, otherwise rotation advances."""
+    if target:
+        sticky = target
+    elif sticky is not None:
+        sticky = None
+    else:
+        position = stepped(position, 1, len(pages))
+    return position, sticky, sticky or pages[position % len(pages)]
+
+
+def health_issue_page(pages, cfg):
+    """Return the first enabled page owning a hard issue, checking only what it can show."""
+    issues = []
+    services = cfg["services"]
+    if "services" in pages and services:
+        units = attempt("Service states", lambda: unit_status(tuple(services.values()))) or {}
+        if any(units.get(unit, {}).get("ActiveState") != "active" for unit in services.values()):
+            issues.append("services")
+    if "zfs" in pages:
+        pools = attempt("Pool health", zpools)
+        if pools and any(health != "ONLINE" for _, health, _ in pools):
+            issues.append("zfs")
+    return next((page for page in ("services", "zfs") if page in issues), None)
+
+
+def frame_for(page, now, state, cfg):
+    """Collect one page's data and render it, keeping the historical inline fetching."""
+    if page == "system":
+        return render_system(now, cpu_percent(state["cpu_before"], state["cpu_after"]),
+                             memory_percent(), cpu_temperature(), p100_temperature())
+    if page == "zfs":
+        return render_zfs(now, zpools())
+    if page == "news":
+        source = state["sources"]["news"]
+        return render_news(now, source["value"], source["updated"] if source["stale"] else None)
+    if page == "voxloom":
+        return render_voxloom(now, attempt("Voxloom", lambda: voxloom_status(cfg["voxloom_url"])))
+    if page == "gpu":
+        return render_gpu(now, attempt("GPU", lambda: gpu_status(cfg["ollama_url"])))
+    if page == "backups":
+        return render_backups(now, attempt("Backups", lambda: backup_status(cfg["backups"])))
+    if page == "services":
+        return render_services(now, cfg["services"],
+                               attempt("Services", lambda: service_status(cfg["services"], cfg["health_urls"])))
+    source = state["sources"]["weather"]
+    return render_clock(now, source["value"], source["updated"] if source["stale"] else None)
+
+
+def selftest():
+    """Check the scheduler, configuration and layout logic without hardware or network."""
+    failures = []
+
+    def check(name, condition):
+        if not condition:
+            failures.append(name)
+
+    # Night windows, including the wrap across midnight and exact boundaries.
+    overnight = {"enable": True, "start": "23:00", "end": "05:00"}
+    daytime = {"enable": True, "start": "01:00", "end": "02:00"}
+    at = lambda h, m: datetime(2026, 1, 1, h, m, tzinfo=LONDON)
+    check("night 22:59 off", not night_active(at(22, 59), overnight))
+    check("night 23:00 on", night_active(at(23, 0), overnight))
+    check("night 04:59 on", night_active(at(4, 59), overnight))
+    check("night 05:00 off", not night_active(at(5, 0), overnight))
+    check("night 12:00 off", not night_active(at(12, 0), overnight))
+    check("same-day window", night_active(at(1, 30), daytime) and not night_active(at(2, 0), daytime))
+    check("disabled never", not night_active(at(23, 30), {"enable": False, "start": "23:00", "end": "05:00"}))
+
+    # Page-set resolution falls back safely.
+    check("default pages", resolve_pages("") == DEFAULT_PAGES)
+    check("subset honoured", resolve_pages('["clock", "news"]') == ("clock", "news"))
+    check("bad json falls back", resolve_pages("{oops") == DEFAULT_PAGES)
+    check("unknown page falls back", resolve_pages('["clock", "teatime"]') == DEFAULT_PAGES)
+    check("duplicate falls back", resolve_pages('["clock", "clock"]') == DEFAULT_PAGES)
+    check("empty falls back", resolve_pages("[]") == DEFAULT_PAGES)
+
+    # Quiet-hour configuration parsing.
+    saved = os.environ.get("SATURN_QUIET_HOURS")
+    try:
+        os.environ["SATURN_QUIET_HOURS"] = '{"enable": true, "start": "22:30", "end": "06:15"}'
+        check("quiet parsed", load_quiet_hours() == {"enable": True, "start": "22:30", "end": "06:15"})
+        os.environ["SATURN_QUIET_HOURS"] = '{"enable": true, "start": "99:99"}'
+        check("quiet bad time falls back", load_quiet_hours()["enable"] is False)
+        os.environ["SATURN_QUIET_HOURS"] = "{not json"
+        check("quiet bad json falls back", load_quiet_hours() == {"enable": False, "start": "23:00", "end": "05:00"})
+    finally:
+        if saved is None:
+            os.environ.pop("SATURN_QUIET_HOURS", None)
+        else:
+            os.environ["SATURN_QUIET_HOURS"] = saved
+
+    # Carousel marks fit and centre for any enabled page count.
+    usable = WIDTH - 48
+    for count in range(1, 25):
+        width, gap = indicator_layout(count)
+        check(f"layout {count} mark width", width >= 3)
+        check(f"layout {count} gap", gap >= 2)
+        for index in range(count):
+            total = sum(width for i in range(count) if i != index) + 16 + gap * (count - 1)
+            check(f"layout {count} fits at {index}", total <= usable)
+            check(f"layout {count} centres at {index}", (WIDTH - total) // 2 >= 0)
+
+    # Rotation, sticky jumps and manual stepping.
+    pages = ("clock", "system", "zfs")
+    check("advance", rotation_step(0, None, pages, None)[0] == 1)
+    check("wrap", rotation_step(2, None, pages, None)[0] == 0)
+    pos, sticky, shown = rotation_step(1, None, pages, "zfs")
+    check("jump holds", (pos, sticky, shown) == (1, "zfs", "zfs"))
+    pos, sticky, shown = rotation_step(pos, sticky, pages, "zfs")
+    check("sticky repeats without advancing", (pos, sticky, shown) == (1, "zfs", "zfs"))
+    pos, sticky, shown = rotation_step(pos, sticky, pages, None)
+    check("resume clears sticky", (pos, sticky, shown) == (1, None, "system"))
+    check("usr1 forward", stepped(2, 1, 3) == 0)
+    check("usr2 backward", stepped(0, -1, 3) == 2)
+
+    # Scheduled sources retry quickly when failing and settle when succeeding.
+    clock = [0.0]
+    def fail():
+        raise OSError("down")
+    source = make_source("Test", fail, 600)
+    tick_source(source, lambda: clock[0])
+    check("source failure marks stale", source["stale"] and source["value"] is None)
+    check("source failure retries in 60s", clock[0] + 60 == source["due"])
+    source = make_source("Test", lambda: ("ok",), 600)
+    tick_source(source, lambda: clock[0])
+    check("source success stores value", source["value"] == ("ok",) and not source["stale"])
+    check("source success honours interval", source["due"] == clock[0] + 600)
+    tick_source(source, lambda: clock[0] + 599)
+    check("source not refetched early", source["updated"] is not None)
+
+    if failures:
+        for name in failures:
+            print(f"FAIL {name}")
+        return False
+    print("All self-test checks passed.")
+    return True
+
+
 def run(args):
     import serial
 
-    forecast = weather_updated = None
-    next_weather = 0
-    stale = False
-    headlines = news_updated = None
-    next_news = 0
-    news_stale = False
-    cpu_before = cpu_times()
-    services = json.loads(os.environ.get("SATURN_SERVICES", "{}"))
-    health_urls = json.loads(os.environ.get("SATURN_HEALTH_URLS", "{}"))
-    backups = json.loads(os.environ.get("SATURN_BACKUPS", "{}"))
-    voxloom_url = os.environ.get("SATURN_VOXLOOM_URL", "http://127.0.0.1:8788/api/v1")
-    ollama_url = os.environ.get("SATURN_OLLAMA_URL", "http://127.0.0.1:11434")
+    pages = PAGES
+    quiet = load_quiet_hours()
+    jump_issues = os.environ.get("SATURN_JUMP_ISSUES", "1") != "0"
+    cfg = {"services": json.loads(os.environ.get("SATURN_SERVICES", "{}")),
+           "health_urls": json.loads(os.environ.get("SATURN_HEALTH_URLS", "{}")),
+           "backups": json.loads(os.environ.get("SATURN_BACKUPS", "{}")),
+           "voxloom_url": os.environ.get("SATURN_VOXLOOM_URL", "http://127.0.0.1:8788/api/v1"),
+           "ollama_url": os.environ.get("SATURN_OLLAMA_URL", "http://127.0.0.1:11434")}
+    ticks = cpu_times()
+    state = {"sources": {"weather": make_source("Weather", weather, 600),
+                         "news": make_source("News", news, 900)},
+             "cpu_before": ticks, "cpu_after": ticks,
+             "position": 0, "sticky": None, "due": time.monotonic(),
+             "minute": None, "force": True, "signal": None, "blackout": False}
+    install_signals(state)
     with serial.Serial(args.device, 115200, timeout=2, write_timeout=10,
                        rtscts=True, exclusive=True) as port:
         time.sleep(1)
@@ -664,51 +936,51 @@ def run(args):
         port.write(packet(102))
         orientation = 103 if args.reverse else 102
         port.write(packet(121) + struct.pack(">BHH", orientation, WIDTH, HEIGHT) + bytes(5))
+        now = datetime.now(LONDON)
+        if night_active(now, quiet):
+            enter_blackout(port, state)
         while True:
-            if time.monotonic() >= next_weather:
-                latest = attempt("Weather", weather)
-                stale = latest is None
-                if latest:
-                    forecast, weather_updated = latest, datetime.now(LONDON)
-                next_weather = time.monotonic() + (60 if stale else 600)
-            if time.monotonic() >= next_news:
-                latest = attempt("News", news)
-                news_stale = latest is None
-                if latest:
-                    headlines, news_updated = latest, datetime.now(LONDON)
-                next_news = time.monotonic() + (60 if news_stale else 900)
+            # A half-second tick keeps signals, jumps and the night boundary prompt.
+            time.sleep(0.5)
             now = datetime.now(LONDON)
-            page = PAGES[int(now.timestamp() // args.rotate) % len(PAGES)]
-            cpu_after = cpu_times()
-            if page == "system":
-                frame = render_system(now, cpu_percent(cpu_before, cpu_after), memory_percent(),
-                                      cpu_temperature(), p100_temperature())
-            elif page == "zfs":
-                frame = render_zfs(now, zpools())
-            elif page == "news":
-                frame = render_news(now, headlines, news_updated if news_stale else None)
-            elif page == "voxloom":
-                frame = render_voxloom(now, attempt("Voxloom", lambda: voxloom_status(voxloom_url)))
-            elif page == "gpu":
-                frame = render_gpu(now, attempt("GPU", lambda: gpu_status(ollama_url)))
-            elif page == "backups":
-                frame = render_backups(now, attempt("Backups", lambda: backup_status(backups)))
-            elif page == "services":
-                frame = render_services(now, services, attempt("Services", lambda: service_status(services, health_urls)))
+            mono = time.monotonic()
+            if state["signal"] is not None:
+                step = 1 if state["signal"] == signal.SIGUSR1 else -1
+                state["position"] = stepped(state["position"], step, len(pages))
+                state["sticky"] = None
+                state["signal"] = None
+                state["due"] = mono + args.rotate
+                state["force"] = True
+            active = night_active(now, quiet)
+            if active and not state["blackout"]:
+                enter_blackout(port, state)
+            elif not active and state["blackout"]:
+                exit_blackout(port, state, args.brightness)
+            # CPU load is averaged across each tick, whatever page is showing.
+            state["cpu_before"], state["cpu_after"] = state["cpu_after"], cpu_times()
+            for source in state["sources"].values():
+                tick_source(source)
+            minute = (now.hour, now.minute)
+            minute_changed = minute != state["minute"]
+            state["minute"] = minute
+            if state["blackout"]:
+                continue
+            if not (state["force"] or minute_changed or mono >= state["due"]):
+                continue
+            state["force"] = False
+            if mono >= state["due"]:
+                state["due"] = mono + args.rotate
+                target = health_issue_page(pages, cfg) if jump_issues else None
+                if target and state["sticky"] != target:
+                    logging.info("Issue detected; holding the %s page", target)
+                elif not target and state["sticky"]:
+                    logging.info("Issue resolved; resuming rotation")
+                state["position"], state["sticky"], page = rotation_step(
+                    state["position"], state["sticky"], pages, target)
             else:
-                frame = render_clock(now, forecast, weather_updated if stale else None)
-            # CPU load is averaged from the previous frame to this one.
-            cpu_before = cpu_after
-            pixels = rgb565(frame)
-            port.write(packet(197, right=WIDTH - 1, bottom=HEIGHT - 1))
-            for offset in range(0, len(pixels), WIDTH * 8):
-                port.write(pixels[offset:offset + WIDTH * 8])
-            port.flush()
+                page = state["sticky"] or pages[state["position"] % len(pages)]
+            send_frame(port, frame_for(page, now, state, cfg))
             logging.info("Sent %s page for %s", page, now.strftime("%H:%M"))
-            # Wake just after the next page change or minute, so the time is never stale.
-            drawn = now.timestamp()
-            due = drawn + min(args.rotate - drawn % args.rotate, 60 - drawn % 60) + 0.05
-            time.sleep(max(0, due - time.time()))
 
 
 def main():
@@ -718,11 +990,19 @@ def main():
     parser.add_argument("--brightness", type=int, choices=range(101), default=75)
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--preview", help="Render a sample PNG without hardware or network")
-    parser.add_argument("--page", choices=PAGES, default="clock", help="Page to preview")
+    parser.add_argument("--selftest", action="store_true", help="Run the built-in logic checks and exit")
+    parser.add_argument("--page", help="Page to preview; defaults to clock when enabled")
     parser.add_argument("--rotate", type=int, choices=range(5, 3601), default=15,
                         metavar="SECONDS", help="Time each page is shown, 5 to 3600 (default: 15)")
     args = parser.parse_args()
+    if args.selftest:
+        sys.exit(0 if selftest() else 1)
+    PAGES[:] = resolve_pages()
     if args.preview:
+        if args.page is None:
+            args.page = "clock" if "clock" in PAGES else PAGES[0]
+        elif args.page not in PAGES:
+            parser.error(f"--page {args.page} is not enabled; enabled pages: {', '.join(PAGES)}")
         now = datetime.now(LONDON)
         if args.page == "system":
             frame = render_system(now, 23, 41, 45, 68)

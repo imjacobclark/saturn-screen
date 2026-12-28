@@ -18,7 +18,40 @@ in {
     rotateSeconds = lib.mkOption {
       type = lib.types.ints.between 5 3600;
       default = 15;
-      description = "Seconds to show each of the eight dashboard pages before switching.";
+      description = "Seconds to show each dashboard page before switching.";
+    };
+    pages = lib.mkOption {
+      type = lib.types.listOf (lib.types.enum [ "clock" "system" "zfs" "voxloom" "gpu" "backups" "services" "news" ]);
+      default = [ "clock" "system" "zfs" "voxloom" "gpu" "backups" "services" "news" ];
+      description = "Pages to rotate through, in order.";
+    };
+    jumpToIssues = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Hold the relevant page while a monitored service is not active or a ZFS pool is unhealthy, resuming rotation once resolved.";
+    };
+    quietHours = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          enable = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Turn the display fully off inside the window below.";
+          };
+          start = lib.mkOption {
+            type = lib.types.str;
+            default = "23:00";
+            description = "HH:MM Europe/London time when the display turns off.";
+          };
+          end = lib.mkOption {
+            type = lib.types.str;
+            default = "05:00";
+            description = "HH:MM Europe/London time when the display comes back.";
+          };
+        };
+      };
+      default = { };
+      description = "Night-time blackout window, evaluated on local London time.";
     };
     voxloomUrl = lib.mkOption {
       type = lib.types.str;
@@ -46,6 +79,17 @@ in {
       description = "Display names and backup units with last-success markers in their state directories (up to three).";
     };
   };
+  assertions = [
+    {
+      assertion = cfg.pages != [ ] && lib.length (lib.unique cfg.pages) == lib.length cfg.pages;
+      message = "services.saturn-screen.pages must be a non-empty list of distinct pages.";
+    }
+    {
+      assertion = builtins.match "[0-1][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]" cfg.quietHours.start != null
+        && builtins.match "[0-1][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]" cfg.quietHours.end != null;
+      message = "services.saturn-screen.quietHours start and end must be valid HH:MM times.";
+    }
+  ];
   config = lib.mkIf cfg.enable {
     boot.kernelModules = [ "cdc_acm" ];
     users.groups.saturn-screen = { };
@@ -70,6 +114,9 @@ in {
         SATURN_SERVICES = builtins.toJSON cfg.monitoredServices;
         SATURN_HEALTH_URLS = builtins.toJSON cfg.healthUrls;
         SATURN_BACKUPS = builtins.toJSON cfg.backups;
+        SATURN_PAGES = builtins.toJSON cfg.pages;
+        SATURN_JUMP_ISSUES = if cfg.jumpToIssues then "1" else "0";
+        SATURN_QUIET_HOURS = builtins.toJSON cfg.quietHours;
       };
       serviceConfig = {
         ExecStartPre = "+${pkgs.systemd}/bin/udevadm trigger --action=change --settle /dev/serial/by-id/usb-Turing_UsbMonitor_USB35INCHIPSV2-if00";

@@ -33,7 +33,7 @@ We apply the principles only. This is not an Apple platform, so do not add San F
 - **Status:** never rely on colour alone. Pool health is always written as a word.
 - **Missing data:** show a dash or say it is unavailable. Never show zero in its place. If old data stays up, say when it was last updated.
 - **Lists:** at most three items in one panel, split by a hairline. Wrap text before shortening it.
-- **Carousel:** a compact set of eight marks indicates the current page. The active mark changes both shape and brightness, so position remains legible without depending on colour.
+- **Carousel:** one mark per enabled page indicates the current page, compressed to fit any count within the margins. The active mark changes both shape and brightness, so position remains legible without depending on colour.
 - **Third-party content:** credit the source by name in plain text. Do not use its logo.
 - **Motion:** none. The panel redraws slowly, so pages switch with a single full frame.
 

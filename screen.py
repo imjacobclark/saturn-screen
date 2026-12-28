@@ -1290,6 +1290,8 @@ def render_clock(now, forecast=None, updated=None):
         label((38, 263), "Weather unavailable", 19, SECONDARY)
         label((442, 220), "—°", 52, anchor="ra")
     else:
+        # Third-party data earns its plain-text credit, per DESIGN.md.
+        label((456, 21), "Open-Meteo", 19, SECONDARY, 500, anchor="ra")
         code, day = forecast["code"], forecast["day"]
         label((442, 187), f"{forecast['temp']}°", 56, weight=450, anchor="ra")
         label((38, 244), condition(code), 20, weight=550)

@@ -27,15 +27,17 @@ jobs:
         run: |
           . /nix/var/nix/profiles/default/etc/profile.d/nix.sh
           ./result/bin/saturn-screen --check-contrast
-      - name: Contact sheet
+      - name: Contact sheets
         run: |
           . /nix/var/nix/profiles/default/etc/profile.d/nix.sh
           mkdir -p previews
-          ./result/bin/saturn-screen --preview-all previews/contact-sheet.png
+          for theme in midnight ember moss; do
+            ./result/bin/saturn-screen --preview-all "previews/contact-sheet-$theme.png" --theme "$theme"
+          done
       - name: Design pin check
         continue-on-error: true
         run: ./design-pin-check.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: contact-sheet
-          path: previews/contact-sheet.png
+          name: contact-sheets
+          path: previews/

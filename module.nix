@@ -53,6 +53,16 @@ in {
       default = { };
       description = "Night-time blackout window, evaluated on local London time.";
     };
+    localApiPort = lib.mkOption {
+      type = lib.types.nullOr lib.types.port;
+      default = null;
+      description = "Serve metrics JSON and accept alert webhooks on 127.0.0.1 at this port; null keeps the local API off.";
+    };
+    theme = lib.mkOption {
+      type = lib.types.enum [ "midnight" "ember" "moss" ];
+      default = "midnight";
+      description = "Gradient palette; every theme passes the contrast gate in CI.";
+    };
     voxloomUrl = lib.mkOption {
       type = lib.types.str;
       default = "http://127.0.0.1:8788/api/v1";
@@ -150,6 +160,8 @@ in {
         SATURN_JUMP_ISSUES = if cfg.jumpToIssues then "1" else "0";
         SATURN_QUIET_HOURS = builtins.toJSON cfg.quietHours;
         SATURN_NETWORK_TARGETS = builtins.toJSON cfg.networkTargets;
+        SATURN_THEME = cfg.theme;
+        SATURN_LOCAL_API_PORT = if cfg.localApiPort == null then "" else toString cfg.localApiPort;
       };
       serviceConfig = {
         ExecStartPre = "+${pkgs.systemd}/bin/udevadm trigger --action=change --settle /dev/serial/by-id/usb-Turing_UsbMonitor_USB35INCHIPSV2-if00";

@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import lru_cache
 from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import urlopen
 from urllib.error import HTTPError
@@ -31,8 +32,12 @@ LONDON = ZoneInfo("Europe/London")
 FONT = os.environ.get("SATURN_FONT", "InterVariable.ttf")
 WEATHER_URL = (
     "https://api.open-meteo.com/v1/forecast?latitude=53.50&longitude=-2.38"
-    "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min"
+    "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset"
     "&timezone=Europe%2FLondon&forecast_days=1"
+)
+AQI_URL = (
+    "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=53.50&longitude=-2.38"
+    "&current=european_aqi&timezone=Europe%2FLondon"
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
 DEFAULT_PAGES = ("clock", "system", "history", "hardware", "zfs", "storage", "network", "rebuild", "voxloom", "gpu", "backups", "services", "news")
@@ -45,6 +50,14 @@ PANEL_RADIUS = 24
 PANEL_BOTTOM = 294
 CONTRAST_MIN = 4.5
 HISTORY_SAMPLES = 240  # about an hour of frames at the default rotation
+# Palettes shift only the gradient mood; semantic colours stay fixed by meaning.
+# Each entry is (base, upper glow, lower glow) RGB increments over black-free floors.
+THEMES = {
+    "midnight": ((9, 15, 28), (25, 20, 43), (5, 24, 53)),
+    "ember": ((14, 10, 9), (38, 18, 8), (10, 16, 30)),
+    "moss": ((8, 14, 10), (14, 30, 16), (6, 20, 34)),
+}
+THEME = THEMES["midnight"]
 # Set only while auditing: record every text run's box and colour, and skip drawing
 # glyphs so backgrounds can be measured beneath them.
 RECORD_TEXT = False
@@ -53,12 +66,23 @@ TEXT_RUNS = []
 
 
 def weather():
+    """Current conditions plus daily context; air quality fails soft on its own."""
     with urlopen(WEATHER_URL, timeout=8) as response:
         data = json.load(response)
     current, daily = data["current"], data["daily"]
-    return (round(current["temperature_2m"]), current["weather_code"],
-            bool(current["is_day"]), round(daily["temperature_2m_max"][0]),
-            round(daily["temperature_2m_min"][0]))
+    forecast = {"temp": round(current["temperature_2m"]), "code": current["weather_code"],
+                "day": bool(current["is_day"]), "high": round(daily["temperature_2m_max"][0]),
+                "low": round(daily["temperature_2m_min"][0]),
+                "uv": (daily.get("uv_index_max") or [None])[0],
+                "sunrise": daily["sunrise"][0][-5:] if daily.get("sunrise") else None,
+                "sunset": daily["sunset"][0][-5:] if daily.get("sunset") else None,
+                "aqi": None, "moon": moon_phase(datetime.now(LONDON).date())}
+    try:
+        with urlopen(AQI_URL, timeout=8) as response:
+            forecast["aqi"] = json.load(response)["current"].get("european_aqi")
+    except (OSError, HTTPException, KeyError, ValueError, TypeError):
+        logging.warning("Air quality unavailable")
+    return forecast
 
 
 def parse_headlines(feed):
@@ -100,6 +124,19 @@ def condition(code):
     if code >= 95:
         return "Thunderstorms"
     return "Rain"
+
+
+MOON_NAMES = ("New", "Waxing crescent", "First quarter", "Waxing gibbous",
+              "Full", "Waning gibbous", "Last quarter", "Waning crescent")
+NEW_MOON_EPOCH = 2451550.1  # Julian date of the January 2000 new moon
+SYNODIC_MONTH = 29.530588853
+
+
+def moon_phase(day):
+    """Name the lunar phase for a date from the mean synodic month; no API needed."""
+    julian = datetime(day.year, day.month, day.day, 12, tzinfo=ZoneInfo("UTC")).timestamp() / 86400 + 2440587.5
+    age = (julian - NEW_MOON_EPOCH) % SYNODIC_MONTH
+    return MOON_NAMES[round(age / SYNODIC_MONTH * 8) % 8]
 
 
 def cpu_times():
@@ -207,6 +244,55 @@ def local_json(base, path):
         return json.load(response)
 
 
+def parse_generation_progress(value):
+    """Percent, finished count and total from strings like '45% 450/1000'."""
+    if not value:
+        return None, None, None
+    percent_match = re.search(r"(\d+(?:\.\d+)?)%", value)
+    count_match = re.search(r"(\d+)\s*/\s*(\d+)", value)
+    percent = min(100, round(float(percent_match[1]))) if percent_match else None
+    done, total = (int(count_match[1]), int(count_match[2])) if count_match else (None, None)
+    return percent, done, total
+
+
+def eta_text(samples):
+    """Estimate remaining minutes from percentage samples spread over time; None when unsure."""
+    recent = [(moment, percent) for moment, percent in samples if percent is not None]
+    if len(recent) < 2:
+        return None
+    (first_moment, first_percent), (last_moment, last_percent) = recent[0], recent[-1]
+    minutes = (last_moment - first_moment) / 60
+    if minutes < 0.1 or last_percent >= 100 or last_percent <= first_percent:
+        return None
+    remaining = (100 - last_percent) / ((last_percent - first_percent) / minutes)
+    if remaining > 7 * 24 * 60:
+        return None
+    return f"{math.ceil(remaining)}m" if remaining < 60 else f"{int(remaining // 60)}h{round(remaining % 60):02d}m"
+
+
+_voxloom_lock = threading.Lock()
+_voxloom_samples = {}  # job id -> bounded [(monotonic, percent)] window
+
+
+def attach_generation_estimates(active):
+    """Annotate active jobs with bar percentages and ETAs derived from observed rates."""
+    with _voxloom_lock:
+        seen = set()
+        for job in active:
+            identifier = job.get("id")
+            percent, _, _ = parse_generation_progress(job.get("generation_progress"))
+            samples = _voxloom_samples.setdefault(identifier, [])
+            samples.append((time.monotonic(), percent))
+            del samples[:-8]
+            seen.add(identifier)
+            stages = job.get("completed_stages")
+            job["bar_percent"] = percent if percent is not None else (
+                round(100 * len(stages) / 4) if stages is not None else None)
+            job["eta"] = eta_text(samples) if percent is not None else None
+        for finished in set(_voxloom_samples) - seen:
+            del _voxloom_samples[finished]
+
+
 def voxloom_status(base):
     jobs = []
     while True:
@@ -220,11 +306,48 @@ def voxloom_status(base):
     for job in active[:2]:
         book = local_json(base, "/books/" + job["book_id"])
         job["title"] = book["title"]
+    attach_generation_estimates(active)
     return counts, active
 
 
 def run_command(*args):
     return subprocess.run(args, capture_output=True, text=True, timeout=5, check=True).stdout
+
+
+def parse_token_totals(body):
+    """Sum every token-counting series Ollama's Prometheus endpoint exposes."""
+    total = 0.0
+    for line in body.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        head, _, _ = line.rpartition(" ")
+        name = head.split("{", 1)[0].strip()
+        if "token" not in name or not (name.endswith("_total") or name.endswith("_count")):
+            continue
+        try:
+            total += float(line.rsplit(" ", 1)[1])
+        except (IndexError, ValueError):
+            continue
+    return total
+
+
+_gpu_lock = threading.Lock()
+_gpu_rate_state = {"at": 0.0, "total": None}
+
+
+def token_rate(ollama_url):
+    """Average generation tokens per second since the previous reading, when exposed."""
+    body = attempt("Ollama metrics", lambda: urlopen(ollama_url.rstrip("/") + "/metrics", timeout=3).read().decode())
+    if body is None:
+        return None
+    total = parse_token_totals(body)
+    with _gpu_lock:
+        previous_at, previous_total = _gpu_rate_state["at"], _gpu_rate_state["total"]
+        moment = time.monotonic()
+        _gpu_rate_state.update(at=moment, total=total)
+        if previous_total is None or moment - previous_at < 5 or total < previous_total:
+            return None
+        return round((total - previous_total) / (moment - previous_at), 1)
 
 
 def gpu_status(ollama_url):
@@ -627,14 +750,29 @@ def rate_kb(previous, current, elapsed):
 def background():
     image = Image.new("RGB", (WIDTH, HEIGHT))
     pixels = image.load()
+    base, upper_glow, lower_glow = THEME
     for y in range(HEIGHT):
         for x in range(WIDTH):
-            glow = math.exp(-((x - 370) ** 2 + (y - 25) ** 2) / 38000)
-            blue = math.exp(-((x - 40) ** 2 + (y - 310) ** 2) / 45000)
-            pixels[x, y] = (int(9 + 25 * glow + 5 * blue),
-                            int(15 + 20 * glow + 24 * blue),
-                            int(28 + 43 * glow + 53 * blue))
+            upper = math.exp(-((x - 370) ** 2 + (y - 25) ** 2) / 38000)
+            lower = math.exp(-((x - 40) ** 2 + (y - 310) ** 2) / 45000)
+            pixels[x, y] = tuple(int(min(255, channel + upper * top + lower * edge))
+                                 for channel, top, edge in zip(base, upper_glow, lower_glow))
     return image
+
+
+def set_theme(name):
+    """Bind a named palette and invalidate the cached gradient."""
+    global THEME
+    THEME = THEMES[name]
+    background.cache_clear()
+
+
+def resolve_theme():
+    name = os.environ.get("SATURN_THEME", "midnight")
+    if name not in THEMES:
+        logging.warning("Unknown SATURN_THEME %s; using midnight", name)
+        return "midnight"
+    return name
 
 
 def canvas(*panels):
@@ -807,21 +945,41 @@ def render_zfs(now, pools):
     return image.convert("RGB")
 
 
-def render_news(now, headlines=None, updated=None):
-    """Draw the headlines. Pass `updated`, when they were fetched, only if they are out of date."""
+def render_news(now, headlines=None, updated=None, alerts=None):
+    """Draw the headlines. Pass `updated`, when they were fetched, only if they are out of date.
+
+    Recent webhook alerts ride above the headlines as a persistent card: a passive display
+    cannot dismiss a modal, so the Alerts principle is translated, not copied.
+    """
     image, draw = canvas((18, 56, 462, PANEL_BOTTOM))
     header(draw, "BBC News", now, updated)
     page_indicator(draw, "news")
+    top = 56
+    if alerts:
+        alert = alerts[0]
+        try:
+            received = datetime.fromisoformat(alert["received"]).astimezone(LONDON).strftime("%H:%M")
+        except (KeyError, ValueError, TypeError):
+            received = ""
+        when = f" · {received}" if received else ""
+        text(draw, (38, 62), f"Alert · {' '.join(str(alert.get('source', 'unknown')).split())[:64]}{when}",
+             18, NORMAL, 600, width=404)
+        for index, line in enumerate(wrap(str(alert.get("message", "")), 19, 450, 404, 2)):
+            text(draw, (38, 86 + index * 24), line, 19, PRIMARY, width=404)
+        draw.line((38, 134, 442, 134), fill=HAIRLINE)
+        top = 142
     if not headlines:
-        text(draw, (38, 76), "Headlines unavailable", 19, SECONDARY)
+        text(draw, (38, top + 20), "Headlines unavailable", 19, SECONDARY)
         return image.convert("RGB")
+    pitch = 51 if alerts else 79
     for row, headline in enumerate(headlines):
-        top = 56 + row * 79
-        if row:
-            draw.line((38, top, 442, top), fill=HAIRLINE)
-        lines = wrap(headline, 20, 550, 404, 3)
+        y = top + row * pitch
+        if row and not alerts:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        lines = wrap(headline, 20, 550, 404, 2 if alerts else 3)
         for index, line in enumerate(lines):
-            middle = top + 40 + round((index - (len(lines) - 1) / 2) * 24)
+            offset = 22 if alerts else 24
+            middle = y + (26 if alerts else 40) + round((index - (len(lines) - 1) / 2) * offset)
             text(draw, (38, middle), line, 20, weight=550, anchor="lm", width=404)
     return image.convert("RGB")
 
@@ -844,16 +1002,25 @@ def render_voxloom(now, status):
         if index:
             draw.line((38, y, 442, y), fill=HAIRLINE)
         kind = job["kind"].replace("_", " ").capitalize()
+        retry = f" · retry {job['attempt']}/{job['max_attempts']}" if job.get("attempt") else ""
         text(draw, (38, y + 5), job.get("title", "Book"), 20, PRIMARY, 650, width=404)
-        text(draw, (38, y + 31), f"{kind} · {job['state'].capitalize()}", 18, SECONDARY, width=404)
-        progress = job.get("generation_progress") or f"{len(job['completed_stages'])}/4 stages complete"
+        text(draw, (38, y + 31), f"{kind} · {job['state'].capitalize()}{retry}", 18, SECONDARY, width=260)
+        # The determinate bar rides beside the state line, clear of every text region;
+        # gauge() hides it entirely when the measurement is unavailable.
+        gauge(draw, (320, y + 34, 442, y + 40), job.get("bar_percent"), NORMAL)
+        percent = job.get("bar_percent")
+        if percent is None:
+            detail = f"{len(job.get('completed_stages', []))}/4 stages"
+        else:
+            estimate = job.get("eta")
+            detail = f"{percent}%" + (f" · est. {estimate}" if estimate else "")
         device = job.get("generation_device") or "Device pending"
-        text(draw, (38, y + 52), progress, 18, NORMAL, width=190)
-        text(draw, (442, y + 52), device, 18, SECONDARY, anchor="ra", width=200)
+        text(draw, (38, y + 52), detail, 18, NORMAL, width=250)
+        text(draw, (442, y + 52), device, 18, SECONDARY, anchor="ra", width=140)
     return image.convert("RGB")
 
 
-def render_gpu(now, status):
+def render_gpu(now, status, rate=None):
     image, draw = canvas((18, 56, 462, 218), (18, 230, 462, PANEL_BOTTOM))
     header(draw, "GPU & inference", now)
     page_indicator(draw, "gpu")
@@ -875,10 +1042,19 @@ def render_gpu(now, status):
     text(draw, (38, 236), "Ollama models" if not models else f"Ollama models · {len(models)} loaded", 18, SECONDARY)
     if models:
         model = models[int(now.timestamp() // 120) % len(models)]
-        size, vram = model.get("size"), model.get("size_vram")
-        placement = f"{round(100 * vram / size)}% GPU" if size and vram is not None else ""
-        text(draw, (38, 259), model["name"], 19, PRIMARY, 550, width=280 if placement else 404)
-        text(draw, (442, 259), placement, 18, SECONDARY, anchor="ra", width=120)
+        expiry = ""
+        expires_at = model.get("expires_at")
+        if expires_at:
+            try:
+                until = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")).astimezone(LONDON)
+                expiry = f"until {until:%H:%M}"
+            except ValueError:
+                pass
+        speed = "" if rate is None else f"{rate} tok/s"
+        # VRAM residency keeps its story in the gauges above; the tail carries timing.
+        tail = " · ".join(part for part in (expiry, speed) if part)
+        text(draw, (38, 259), model["name"], 19, PRIMARY, 550, width=180)
+        text(draw, (442, 259), tail, 18, SECONDARY, anchor="ra", width=230)
     else:
         text(draw, (38, 259), "Unavailable" if models is None else "None loaded", 19, PRIMARY, 550)
     return image.convert("RGB")
@@ -1103,8 +1279,8 @@ def render_clock(now, forecast=None, updated=None):
     image, draw = canvas((18, 174, 462, PANEL_BOTTOM))
     page_indicator(draw, "clock")
 
-    def label(position, value, size, colour=PRIMARY, weight=400, anchor="la"):
-        text(draw, position, value, size, colour, weight, anchor)
+    def label(position, value, size, colour=PRIMARY, weight=400, anchor="la", width=None):
+        text(draw, position, value, size, colour, weight, anchor, width)
 
     label((24, 18), now.strftime("%A, %d %B").replace(" 0", " "), 22, SECONDARY, 550)
     label((240, 105), now.strftime("%H:%M"), 112, weight=550, anchor="mm")
@@ -1114,12 +1290,19 @@ def render_clock(now, forecast=None, updated=None):
         label((38, 263), "Weather unavailable", 19, SECONDARY)
         label((442, 220), "—°", 52, anchor="ra")
     else:
-        temp, code, day, high, low = forecast
-        label((442, 187), f"{temp}°", 56, weight=450, anchor="ra")
+        code, day = forecast["code"], forecast["day"]
+        label((442, 187), f"{forecast['temp']}°", 56, weight=450, anchor="ra")
         label((38, 244), condition(code), 20, weight=550)
-        label((442, 258), f"H {high}°   L {low}°", 18, SECONDARY, anchor="ra")
+        label((442, 258), f"H {forecast['high']}°   L {forecast['low']}°", 18, SECONDARY, anchor="ra")
+        surroundings = [part for part in (
+            f"AQI {forecast['aqi']}" if forecast.get("aqi") is not None else None,
+            f"UV {forecast['uv']}" if forecast.get("uv") is not None else None,
+            f"Sets {forecast['sunset']}" if forecast.get("sunset") else None,
+            forecast.get("moon")) if part]
         if updated:
             label((38, 268), updated.strftime("Updated %H:%M"), 18, SECONDARY)
+        elif surroundings:
+            label((38, 268), " · ".join(surroundings), 18, SECONDARY, width=404)
         # A compact, original weather glyph.
         if code == 0:
             draw.ellipse((222, 218, 251, 247), fill="#ffda82" if day else "#e2ebff")
@@ -1152,6 +1335,109 @@ def rgb565(image):
     for offset, (r, g, b) in enumerate(image.getdata()):
         struct.pack_into("<H", result, offset * 2, (r >> 3) << 11 | (g >> 2) << 5 | b >> 3)
     return result
+
+
+ALERT_LOCK = threading.Lock()
+ALERTS = deque(maxlen=5)  # newest first, shared between the API thread and the renderer
+
+
+def record_alert(source, message):
+    """Store one sanitised webhook alert; control characters become word breaks."""
+    spaced = "".join(character if character.isprintable() else " " for character in message)
+    entry = {"source": " ".join(source.split())[:64],
+             "message": " ".join(spaced.split())[:280],
+             "received": datetime.now(LONDON).isoformat(timespec="seconds")}
+    with ALERT_LOCK:
+        ALERTS.appendleft(entry)
+    return len(ALERTS)
+
+
+def recent_alerts():
+    with ALERT_LOCK:
+        return list(ALERTS)
+
+
+_network_cache = CachedCollector("Network status", network_status, 120)
+
+
+def load_local_api():
+    raw = os.environ.get("SATURN_LOCAL_API_PORT", "")
+    return int(raw) if raw.isdigit() and 1 <= int(raw) <= 65535 else None
+
+
+def build_snapshot(state, deep=False):
+    """JSON-serialisable view of what the display knows, for loopback consumers."""
+    now = datetime.now(LONDON)
+    snapshot = {"generated": now.isoformat(timespec="seconds"),
+                "display": {"page": state.get("current_page"), "blackout": state["blackout"]},
+                "sources": {name: {"value": source["value"],
+                                   "updated": source["updated"].isoformat() if source["updated"] else None,
+                                   "stale": source["stale"]}
+                            for name, source in state["sources"].items()},
+                "history": {key: list(values)[-60:] for key, values in state["history"].items()},
+                "alerts": recent_alerts()}
+    if deep:
+        snapshot["storage"] = _storage_depth.get()
+        snapshot["network"] = _network_cache.get()
+        freshness = attempt("Configuration age", config_freshness)
+        snapshot["configuration"] = None if freshness is None else {
+            **freshness, "swapped": freshness["swapped"].isoformat()}
+    return snapshot
+
+
+def start_local_api(port, state):
+    """Loopback-only metrics and alert intake; request failures never touch the display loop."""
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "SaturnScreen/1.0"
+
+        def log_message(self, log_format, *args):
+            logging.info("local-api " + log_format, *args)
+
+        def respond(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            try:
+                path, _, query = self.path.partition("?")
+                if path != "/snapshot.json":
+                    self.respond(404, {"error": "not found"})
+                elif query == "deep=1":
+                    self.respond(200, build_snapshot(state, deep=True))
+                else:
+                    self.respond(200, build_snapshot(state))
+            except Exception as error:
+                logging.warning("Snapshot failed: %s", error)
+                self.respond(500, {"error": "snapshot unavailable"})
+
+        def do_POST(self):
+            try:
+                if self.path.partition("?")[0] != "/alert":
+                    self.respond(404, {"error": "not found"})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 < length <= 4096:
+                    self.respond(400, {"error": "body must be 1..4096 bytes"})
+                    return
+                payload = json.loads(self.rfile.read(length))
+                source, message = payload.get("source"), payload.get("message")
+                if not isinstance(source, str) or not isinstance(message, str) or not message.strip():
+                    self.respond(400, {"error": "source and message are required strings"})
+                    return
+                self.respond(200, {"stored": record_alert(source, message)})
+            except Exception as error:
+                logging.warning("Alert intake failed: %s", error)
+                self.respond(400, {"error": "unparsable alert"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=server.serve_forever, name="local-api", daemon=True).start()
+    logging.info("Local API listening on 127.0.0.1:%d", port)
+    return server
 
 
 def send_frame(port, image):
@@ -1297,11 +1583,13 @@ def frame_for(page, now, state, cfg):
         return render_zfs(now, zpools())
     if page == "news":
         source = state["sources"]["news"]
-        return render_news(now, source["value"], source["updated"] if source["stale"] else None)
+        return render_news(now, source["value"], source["updated"] if source["stale"] else None,
+                           alerts=recent_alerts() or None)
     if page == "voxloom":
         return render_voxloom(now, attempt("Voxloom", lambda: voxloom_status(cfg["voxloom_url"])))
     if page == "gpu":
-        return render_gpu(now, attempt("GPU", lambda: gpu_status(cfg["ollama_url"])))
+        status = attempt("GPU", lambda: gpu_status(cfg["ollama_url"]))
+        return render_gpu(now, status, token_rate(cfg["ollama_url"]) if status else None)
     if page == "backups":
         return render_backups(now, attempt("Backups", lambda: backup_status(cfg["backups"])))
     if page == "services":
@@ -1312,7 +1600,7 @@ def frame_for(page, now, state, cfg):
     if page == "rebuild":
         return render_rebuild(now, attempt("Configuration age", config_freshness))
     if page == "network":
-        return render_network(now, attempt("Network status", network_status))
+        return render_network(now, _network_cache.get())
     if page == "storage":
         return render_storage(now, _storage_depth.get())
     if page == "history":
@@ -1329,16 +1617,28 @@ def sample_frame(page, now):
         return render_zfs(now, [("saturn", "ONLINE", 23), ("titan", "ONLINE", 32),
                                 ("iapetus", "ONLINE", 37), ("rhea", "ONLINE", 99)])
     if page == "news":
+        alert = {"source": "uptime-kuma", "message": "BookOrbit health check failed twice in ten minutes",
+                 "received": (now - timedelta(minutes=6)).isoformat()}
         return render_news(now, [
             "Sample headline that fits on one line",
             "A longer sample headline that needs a second line to fit on the display",
-            "A sample headline as long as the longest ones in the feed, which runs on to a third line of text"])
+            "A sample headline as long as the longest ones in the feed, which runs on to a third line of text"],
+            alerts=[alert])
     if page == "voxloom":
         return render_voxloom(now, ({"queued": 31, "completed": 7, "failed": 3}, [
-            {"title": "Theorem Proving in Lean 4", "kind": "audiobook", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "45% 450/1000", "generation_device": "Tesla P100"},
-            {"title": "Inside the Transformer", "kind": "podcast", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "Episode 1 of 1", "generation_device": "Auto (Notebook)"}]))
+            {"id": "sample-audiobook", "title": "Theorem Proving in Lean 4", "kind": "audiobook",
+             "state": "generating", "attempt": 0, "max_attempts": 3, "completed_stages": ["extracting"],
+             "generation_progress": "45% 450/1000", "generation_device": "Tesla P100",
+             "bar_percent": 45, "eta": "42m"},
+            {"id": "sample-podcast", "title": "Inside the Transformer", "kind": "podcast",
+             "state": "generating", "attempt": 1, "max_attempts": 3, "completed_stages": ["extracting"],
+             "generation_progress": "Episode 1 of 1", "generation_device": "Auto (Notebook)",
+             "bar_percent": 25, "eta": None}]))
     if page == "gpu":
-        return render_gpu(now, ([("Tesla P100-PCIE-16GB", 64, 11200, 16384, 68), ("Quadro P620", 32, 1200, 2048, 51)], [{"name": "qwen4:35b"}]))
+        model = {"name": "qwen4:35b", "size": 22908463104, "size_vram": 22908463104,
+                 "expires_at": (now + timedelta(hours=5)).isoformat()}
+        return render_gpu(now, ([("Tesla P100-PCIE-16GB", 64, 11200, 16384, 68),
+                                 ("Quadro P620", 32, 1200, 2048, 51)], [model]), rate=7.4)
     if page == "backups":
         return render_backups(now, ([("Saturn → Titan", "inactive", now - timedelta(hours=5), True, "0"),
                                      ("Titan → Iapetus", "activating", now, False, "2"),
@@ -1374,7 +1674,9 @@ def sample_frame(page, now):
             "oldest": {"rhea": int((now - timedelta(days=78, hours=3)).timestamp()),
                        "saturn": int((now - timedelta(days=12, hours=4)).timestamp())}})
     if page == "clock":
-        return render_clock(now, (8, 2, True, 10, 4))
+        return render_clock(now, {"temp": 8, "code": 2, "day": True, "high": 10, "low": 4,
+                                  "uv": 2, "sunrise": "08:31", "sunset": "15:58",
+                                  "aqi": 3, "moon": "Waxing gibbous"})
     raise ValueError(f"unknown page {page}")
 
 
@@ -1406,7 +1708,7 @@ def parse_colour(value):
 
 
 def check_contrast():
-    """Audit every sample page: each text run against the brightest pixels behind it.
+    """Audit every sample page in every theme: each text run against the brightest pixels behind it.
 
     Pages are rendered without glyphs, so the measurement reflects the panel surface
     text would sit on, never the text measured against itself.
@@ -1416,22 +1718,25 @@ def check_contrast():
     worst = (math.inf, "")
     RECORD_TEXT = SUPPRESS_TEXT = True
     try:
-        for page in DEFAULT_PAGES:
-            TEXT_RUNS.clear()
-            frame = sample_frame(page, now)
-            pixels = frame.load()
-            for box, colour in TEXT_RUNS:
-                left, top = max(0, box[0] - 1), max(0, box[1] - 1)
-                right, bottom = min(WIDTH, box[2] + 2), min(HEIGHT, box[3] + 2)
-                brightest = max((pixels[x, y] for x in range(left, right, 2)
-                                 for y in range(top, bottom, 2)), key=luminance)
-                ratio = contrast_ratio(parse_colour(colour), brightest)
-                if ratio < worst[0]:
-                    worst = (ratio, f"{page}: {colour} on brightest panel pixel")
-                if ratio < CONTRAST_MIN:
-                    print(f"FAIL contrast {page}: {colour} measures {ratio:.2f}:1, below {CONTRAST_MIN}:1")
+        for theme in THEMES:
+            set_theme(theme)
+            for page in DEFAULT_PAGES:
+                TEXT_RUNS.clear()
+                frame = sample_frame(page, now)
+                pixels = frame.load()
+                for box, colour in TEXT_RUNS:
+                    left, top = max(0, box[0] - 1), max(0, box[1] - 1)
+                    right, bottom = min(WIDTH, box[2] + 2), min(HEIGHT, box[3] + 2)
+                    brightest = max((pixels[x, y] for x in range(left, right, 2)
+                                     for y in range(top, bottom, 2)), key=luminance)
+                    ratio = contrast_ratio(parse_colour(colour), brightest)
+                    if ratio < worst[0]:
+                        worst = (ratio, f"{theme}/{page}: {colour} on brightest panel pixel")
+                    if ratio < CONTRAST_MIN:
+                        print(f"FAIL contrast {theme}/{page}: {colour} measures {ratio:.2f}:1, below {CONTRAST_MIN}:1")
     finally:
         RECORD_TEXT = SUPPRESS_TEXT = False
+        set_theme(resolve_theme())
     print(f"Worst text contrast: {worst[0]:.2f}:1 ({worst[1]})")
     return worst[0] >= CONTRAST_MIN
 
@@ -1603,6 +1908,47 @@ def selftest():
     clock[0] = 800.0
     check("collector refreshes past ttl", collector.get() == "updated" and len(calls) == 4)
 
+    # Weather context, Voxloom estimate maths and Ollama metric parsing.
+    check("moon new anchor", moon_phase(datetime(2000, 1, 6).date()) == "New")
+    check("moon full anchor", moon_phase(datetime(2000, 1, 21).date()) == "Full")
+    check("progress parsed", parse_generation_progress("45% 450/1000") == (45, 450, 1000))
+    check("progress bare percent", parse_generation_progress("12% done") == (12, None, None))
+    check("progress episode unmatched", parse_generation_progress("Episode 1 of 1") == (None, None, None))
+    check("eta from rate", eta_text([(0.0, 10.0), (600.0, 25.0)]) == "50m")
+    check("eta needs spread", eta_text([(0.0, 10.0), (3.0, 20.0)]) is None)
+    check("eta flat is unknown", eta_text([(0.0, 10.0), (600.0, 10.0)]) is None)
+    check("eta far future capped", eta_text([(0.0, 10.0), (600.0, 10.001)]) is None)
+    tokens_fixture = ('# HELP example\nx_tokens_total{model="a"} 100\nplain_counter 5\n'
+                      'y_token_count 25\nmalformed line without value\n')
+    check("token totals summed", parse_token_totals(tokens_fixture) == 125.0)
+
+    # Loopback API parsing, alert hygiene and snapshot serialisation.
+    saved_port = os.environ.get("SATURN_LOCAL_API_PORT")
+    try:
+        os.environ["SATURN_LOCAL_API_PORT"] = "8790"
+        check("api port parsed", load_local_api() == 8790)
+        os.environ["SATURN_LOCAL_API_PORT"] = "not-a-port"
+        check("api port rejected", load_local_api() is None)
+        os.environ.pop("SATURN_LOCAL_API_PORT")
+        check("api port optional", load_local_api() is None)
+    finally:
+        if saved_port is None:
+            os.environ.pop("SATURN_LOCAL_API_PORT", None)
+        else:
+            os.environ["SATURN_LOCAL_API_PORT"] = saved_port
+    record_alert("  uptime   kuma ", "bad\x00 control\nchar   spaces\tend ")
+    stored = recent_alerts()[0]
+    check("alert sanitised", stored["message"] == "bad control char spaces end")
+    check("alert source trimmed", stored["source"] == "uptime kuma")
+    fake_state = {"sources": {"weather": make_source("Weather", lambda: ("v",), 600)},
+                  "history": {"cpu": deque(maxlen=4)}, "blackout": False}
+    tick_source(fake_state["sources"]["weather"], clock=lambda: 99.0)
+    serialised = json.dumps(build_snapshot(fake_state))
+    check("snapshot serialises", '"weather"' in serialised and '"history"' in serialised)
+    set_theme("ember")
+    check("theme switch binds", THEME is THEMES["ember"] and background() is not None)
+    set_theme("midnight")
+
     check("sample contrast audit", check_contrast())
 
     if failures:
@@ -1654,6 +2000,10 @@ def run(args):
                          "mem": deque(maxlen=HISTORY_SAMPLES),
                          "net": deque(maxlen=HISTORY_SAMPLES)}}
     install_signals(state)
+    set_theme(resolve_theme())
+    api_port = load_local_api()
+    if api_port:
+        start_local_api(api_port, state)
     with serial.Serial(args.device, 115200, timeout=2, write_timeout=10,
                        rtscts=True, exclusive=True) as port:
         time.sleep(1)
@@ -1714,6 +2064,7 @@ def run(args):
                     state["position"], state["sticky"], pages, target)
             else:
                 page = state["sticky"] or pages[state["position"] % len(pages)]
+            state["current_page"] = page
             send_frame(port, frame_for(page, now, state, cfg))
             logging.info("Sent %s page for %s", page, now.strftime("%H:%M"))
             append_history(state)
@@ -1733,11 +2084,14 @@ def main():
                         help="Measure sample-page text contrast and exit nonzero below 4.5:1")
     parser.add_argument("--selftest", action="store_true", help="Run the built-in logic checks and exit")
     parser.add_argument("--page", help="Page to preview; defaults to clock when enabled")
+    parser.add_argument("--theme", choices=tuple(THEMES),
+                        help="Palette for previews and audits (runtime default: SATURN_THEME)")
     parser.add_argument("--rotate", type=int, choices=range(5, 3601), default=15,
                         metavar="SECONDS", help="Time each page is shown, 5 to 3600 (default: 15)")
     args = parser.parse_args()
     if args.selftest:
         sys.exit(0 if selftest() else 1)
+    set_theme(args.theme or resolve_theme())
     if args.check_contrast:
         sys.exit(0 if check_contrast() else 1)
     PAGES[:] = resolve_pages()

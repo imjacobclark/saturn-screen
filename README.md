@@ -2,7 +2,7 @@
 
 A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between its enabled pages (eleven by default):
 
-- **Clock**: time, date, and weather.
+- **Clock**: time, date, and weather with air quality, UV index, sunset and moon phase.
 - **System**: CPU and memory use, CPU package temperature, and Tesla P100 temperature.
 - **History**: hour-long static sparklines of CPU load, memory and network throughput, with the current value dominant beside each chart.
 - **Hardware**: kernel-visible sensor temperatures, fan speeds and drive models. SMART health needs privileges the service deliberately lacks, so it is intentionally absent.
@@ -10,8 +10,8 @@ A 480 × 320 landscape desk display with a London-local 24-hour clock and live w
 - **Storage detail**: pool read/write operations per second, ARC hit share since boot, data-error words and oldest snapshot ages.
 - **Network**: internet and DNS latency in milliseconds with reachable words, plus interface states and addresses.
 - **Configuration**: days since activation, and whether boot matches the running configuration or a reboot applies a new kernel.
-- **Voxloom**: queue totals, active titles, current workflow stage, and reported generation progress and device.
-- **GPU & inference**: GPU utilisation, VRAM, temperatures, and loaded Ollama models.
+- **Voxloom**: queue totals, active titles, retry counts, determinate progress bars with estimated finish times, and reported devices.
+- **GPU & inference**: GPU utilisation, VRAM, temperatures, and loaded Ollama models with unloading times and generation speed where Ollama exposes metrics.
 - **Backups & scrubs**: replication service state, last confirmed success with opt-in staleness flags, restart counts, and ZFS scrub progress.
 - **Service health**: systemd service state, uptime streaks, restart counts and recent errors.
 - **News**: the top three BBC News headlines.
@@ -35,6 +35,8 @@ services.saturn-screen = {
     start = "23:00";
     end = "05:00";
   };
+  theme = "midnight"; # midnight, ember or moss
+  localApiPort = 8790; # optional loopback metrics JSON and webhook intake
 };
 ```
 
@@ -56,12 +58,15 @@ nix run . -- --preview storage.png --page storage
 nix run . -- --preview hardware.png --page hardware
 nix run . -- --preview network.png --page network
 nix run . -- --preview rebuild.png --page rebuild
+nix run . -- --preview clock.png --page clock --theme ember
 nix run . -- --preview-all contact-sheet.png
 nix run . -- --check-contrast
 nix run . -- --selftest
 ```
 
 The previews use sample data. The installed service uses live data and handles UK daylight saving automatically. Continuous integration renders the contact sheet on pull requests touching the renderer, fails any text measuring below 4.5:1 contrast, and warns when the upstream design catalog moves past the commit `DESIGN.md` pins (`design-pin-check.sh`).
+
+With `localApiPort` set, the service also listens on 127.0.0.1 only: `GET /snapshot.json` returns display state, cached weather and news, history tails and recent alerts — `?deep=1` adds storage, network and configuration readings — and `POST /alert` with `{"source", "message"}` stores a webhook alert that rides above the headlines with plain-text source credit. The local API is loopback-only by design; treat it accordingly on shared hosts.
 
 ## System page
 

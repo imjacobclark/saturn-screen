@@ -48,6 +48,7 @@ Every surface names the component it translates, so reviews check intent as well
 | CPU, memory, VRAM and pool fills | Gauges | Fill proportional to usage, thresholds chosen by meaning (80 %, 90 %) |
 | Trend sparklines | Charts | Static polylines, newest reading at the right edge, current value dominant beside the chart |
 | Headlines, services, backups, jobs | Lists and tables | At most three rows per panel, split by a hairline |
+| Webhook alerts | Alerts — translated | Persistent card above the headlines with plain-text source credit; a passive display cannot dismiss a modal |
 | Night blackout | *(device state, not UI)* | Recorded in the deviations register |
 
 ## Feature checklist
@@ -72,6 +73,7 @@ Exceptions to the catalog, recorded with their reasoning. The register grows as 
 | Deviation | Reasoning | Date |
 |---|---|---|
 | Quiet hours turn the panel fully off instead of dimming | The display has no appearance setting and lives in often-dim rooms; while dark, legibility and material rules do not apply, and restoration is immediate on wake | 2026-12-28 |
+| Alert webhook messages render as a persistent card above headlines instead of a dismissible modal | The display has no inputs, so an alert could never be dismissed; dominant position plus plain-text source credit keeps it prominent without interaction | 2026-12-28 |
 
 ## Deliberate exceptions
 

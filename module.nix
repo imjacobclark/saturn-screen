@@ -76,7 +76,7 @@ in {
         ExecStart = "${package}/bin/saturn-screen --device /dev/saturn-screen --brightness ${toString cfg.brightness} --rotate ${toString cfg.rotateSeconds}${lib.optionalString cfg.reverse " --reverse"}";
         User = "saturn-screen";
         Group = "saturn-screen";
-        SupplementaryGroups = lib.optional (cfg.monitoredServices != { }) "systemd-journal";
+        SupplementaryGroups = lib.optional (cfg.monitoredServices != { } || cfg.backups != { }) "systemd-journal";
         Restart = "always";
         RestartSec = 5;
         NoNewPrivileges = true;

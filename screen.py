@@ -227,7 +227,7 @@ def gpu_status(ollama_url):
 def unit_status(units):
     if not units:
         return {}
-    output = run_command("systemctl", "show", "--property=Id,LoadState,ActiveState,Result,ExecMainStatus", *units)
+    output = run_command("systemctl", "show", "--property=Id,LoadState,ActiveState,Result,ExecMainStatus,InvocationID", *units)
     return {item["Id"]: item for block in output.strip().split("\n\n")
             if (item := dict(line.split("=", 1) for line in block.splitlines() if "=" in line)).get("Id")}
 
@@ -288,6 +288,14 @@ def backup_status(backups):
             last = datetime.fromtimestamp(marker.stat().st_mtime, LONDON)
         except OSError:
             last = None
+            # Before the first persistent marker is written, the last invocation
+            # is usable only when both its completion message and exit result agree.
+            invocation = info.get("InvocationID")
+            if state == "inactive" and info.get("Result") == "success" and invocation and invocation != "0" * 32:
+                log = attempt("Backup history", lambda: run_command("journalctl", f"_SYSTEMD_INVOCATION_ID={invocation}", "--grep=^Backup complete$", "--lines=1", "--output=json", "--no-pager"))
+                if log and log.strip():
+                    entry = json.loads(log.splitlines()[-1])
+                    last = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1e6, LONDON)
         rows.append((label, state, last))
     return rows, attempt("ZFS scrub", scrub_status)
 
@@ -530,7 +538,8 @@ def render_backups(now, status):
         text(draw, (442, y + 14), timestamp, 18, SECONDARY, anchor="ra", width=190)
     text(draw, (38, 227), "ZFS scrub", 18, SECONDARY)
     if scrubs:
-        name, detail, running = scrubs[int(now.timestamp() // 120) % len(scrubs)] if not any(row[2] for row in scrubs) else scrubs[0]
+        shown = [row for row in scrubs if row[2]] or scrubs
+        name, detail, running = shown[int(now.timestamp() // 120) % len(shown)]
         text(draw, (38, 253), name, 20, PRIMARY, 600, width=140)
         text(draw, (442, 253), detail, 18, NORMAL if running else SECONDARY, anchor="ra", width=250)
     else:

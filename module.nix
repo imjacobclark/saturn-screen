@@ -18,7 +18,7 @@ in {
     rotateSeconds = lib.mkOption {
       type = lib.types.ints.between 5 3600;
       default = 15;
-      description = "Seconds to show each page (clock, system status, then news) before switching.";
+      description = "Seconds to show each page (clock, CPU and memory, ZFS pools, then news) before switching.";
     };
   };
   config = lib.mkIf cfg.enable {
@@ -37,7 +37,8 @@ in {
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       # Use the system's own ZFS tools so they match the loaded kernel module.
-      path = lib.optional config.boot.zfs.enabled config.boot.zfs.package;
+      path = lib.optional config.boot.zfs.enabled config.boot.zfs.package
+        ++ lib.optional (lib.elem "nvidia" config.services.xserver.videoDrivers) config.hardware.nvidia.package.bin;
       serviceConfig = {
         ExecStartPre = "+${pkgs.systemd}/bin/udevadm trigger --action=change --settle /dev/serial/by-id/usb-Turing_UsbMonitor_USB35INCHIPSV2-if00";
         ExecStart = "${package}/bin/saturn-screen --device /dev/saturn-screen --brightness ${toString cfg.brightness} --rotate ${toString cfg.rotateSeconds}${lib.optionalString cfg.reverse " --reverse"}";

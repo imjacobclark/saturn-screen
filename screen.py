@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 from functools import lru_cache
 from http.client import HTTPException
+from pathlib import Path
 from urllib.request import urlopen
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
@@ -25,7 +26,7 @@ WEATHER_URL = (
     "&timezone=Europe%2FLondon&forecast_days=1"
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
-PAGES = ("clock", "system", "news")
+PAGES = ("clock", "system", "zfs", "news")
 PRIMARY, SECONDARY = "#ffffff", "#c5d5e9"
 NORMAL, WARNING, CRITICAL = "#91c6ff", "#ffda82", "#ffbdb8"
 TRACK, HAIRLINE = "#1c2740", "#7f8db0"
@@ -110,6 +111,53 @@ def memory_percent():
     except (OSError, KeyError, ValueError):
         pass
     return min(100, max(0, round(100 * (1 - available / info["MemTotal"]))))
+
+
+def cpu_temperature(hwmon_root=Path("/sys/class/hwmon")):
+    """CPU package/die temperature from the kernel's CPU-specific sensors."""
+    temperatures = {}
+    for device in sorted(hwmon_root.glob("hwmon*")):
+        try:
+            driver = (device / "name").read_text().strip()
+            if driver not in ("k10temp", "zenpower", "coretemp"):
+                continue
+            for reading in sorted(device.glob("temp*_input")):
+                label = reading.with_name(reading.name.replace("_input", "_label"))
+                name = label.read_text().strip() if label.exists() else ""
+                if name in ("Tdie", "Tctl") or name.startswith("Package id "):
+                    temperatures.setdefault(name, []).append(round(int(reading.read_text()) / 1000))
+        except (OSError, ValueError):
+            continue
+    for name in ("Tdie", "Tctl"):
+        if name in temperatures:
+            return max(temperatures[name])
+    return max((value for name, values in temperatures.items()
+                if name.startswith("Package id ") for value in values), default=None)
+
+
+def parse_p100_temperature(output):
+    """Select the P100 by model name, independent of CUDA device order."""
+    temperatures = []
+    for line in output.splitlines():
+        if "," not in line:
+            continue
+        name, value = line.rsplit(",", 1)
+        if "P100" in name.replace("-", " ").split():
+            try:
+                temperatures.append(round(float(value.strip())))
+            except (ValueError, OverflowError):
+                continue
+    return max(temperatures, default=None)
+
+
+def p100_temperature():
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=name,temperature.gpu", "--format=csv,noheader,nounits"],
+                                capture_output=True, text=True, timeout=5, check=True)
+        return parse_p100_temperature(result.stdout)
+    except (OSError, subprocess.SubprocessError) as error:
+        logging.warning("P100 temperature query failed: %s", error)
+        return None
 
 
 def parse_pools(output):
@@ -207,48 +255,46 @@ def gauge(draw, box, used):
         draw.rounded_rectangle((left, top, end, bottom), radius=height // 2, fill=usage_colour(used))
 
 
-def render_system(now, cpu, memory, pools):
-    image, draw = canvas((18, 56, 234, 162), (246, 56, 462, 162), (18, 174, 462, 302))
-    header(draw, "System", now)
+def render_system(now, cpu, memory, cpu_temp, p100_temp):
+    image, draw = canvas((18, 56, 234, 173), (246, 56, 462, 173),
+                         (18, 185, 234, 302), (246, 185, 462, 302))
+    header(draw, "CPU & memory", now)
 
     for left, name, used in ((38, "CPU", cpu), (266, "Memory", memory)):
         text(draw, (left, 72), name, 18, SECONDARY, 500)
         text(draw, (left + 176, 126), "—" if used is None else f"{used}%", 42, weight=500, anchor="rs")
-        gauge(draw, (left, 138, left + 176, 146), used)
+        gauge(draw, (left, 147, left + 176, 155), used)
+
+    for left, name, temperature in ((38, "CPU temp", cpu_temp), (266, "P100 temp", p100_temp)):
+        text(draw, (left, 201), name, 18, SECONDARY, 500)
+        text(draw, (left + 176, 267), "—" if temperature is None else f"{temperature}°C",
+             42, weight=500, anchor="rs")
+    return image.convert("RGB")
+
+
+def render_zfs(now, pools):
+    boxes = ((18, 56, 234, 173), (246, 56, 462, 173),
+             (18, 185, 234, 302), (246, 185, 462, 302))
+    image, draw = canvas(*(boxes[:min(4, len(pools))] if pools else ((18, 56, 462, 302),)))
+    header(draw, "ZFS pools", now)
 
     if not pools:
-        text(draw, (38, 188), "ZFS pools", 26, weight=650)
-        text(draw, (38, 230), "Status unavailable" if pools is None else "No pools found", 19, SECONDARY)
+        text(draw, (38, 76), "Status unavailable" if pools is None else "No pools found", 19, SECONDARY)
         return image.convert("RGB")
 
-    def status(pool):
+    shown = pools if len(pools) <= 4 else pools[:3]
+    for (left, top, right, bottom), pool in zip(boxes, shown):
         name, health, free = pool
         colour = SECONDARY if health == "ONLINE" else WARNING if health == "DEGRADED" else CRITICAL
-        return name, health.capitalize(), colour, free, None if free is None else 100 - free
-
-    if len(pools) == 1:
-        name, health, colour, free, used = status(pools[0])
-        text(draw, (38, 188), name, 26, weight=650, width=230)
-        text(draw, (38, 219), health, 19, colour, 550)
-        if used is not None:
-            text(draw, (38, 248), f"{used}% used", 18, SECONDARY)
-        text(draw, (442, 230), "—" if free is None else f"{free}%", 46, weight=500, anchor="rs")
-        text(draw, (442, 248), "free", 18, SECONDARY, anchor="ra")
-        gauge(draw, (38, 278, 442, 286), used)
-        return image.convert("RGB")
-
-    # Three rows fit; with more pools the last row counts the healthiest remainder.
-    shown = pools if len(pools) <= 3 else pools[:2]
-    for row, pool in enumerate(shown):
-        top = 184 + row * 38 + (12 if len(pools) == 2 else 0) * (row + 1)
-        name, health, colour, free, used = status(pool)
-        text(draw, (38, top), name, 18, weight=600, width=108)
-        text(draw, (154, top), health, 18, colour, 500, width=104)
-        text(draw, (442, top), "—" if free is None else f"{used}% used · {free}% free",
-             18, weight=500, anchor="ra")
-        gauge(draw, (38, top + 25, 442, top + 30), used)
-    if len(pools) > 3:
-        text(draw, (38, 264), f"+{len(pools) - 2} more pools", 18, SECONDARY)
+        used = None if free is None else 100 - free
+        text(draw, (left + 20, top + 16), name, 21, weight=650, width=176)
+        text(draw, (left + 20, top + 43), health.capitalize(), 18, colour, 500, width=176)
+        text(draw, (right - 20, top + 78), "—" if free is None else f"{free}% free", 23,
+             weight=500, anchor="rs", width=176)
+        text(draw, (left + 20, bottom - 38), "— used" if used is None else f"{used}% used", 18, SECONDARY)
+        gauge(draw, (left + 20, bottom - 14, right - 20, bottom - 6), used)
+    if len(pools) > 4:
+        text(draw, (266, 230), f"+{len(pools) - 3} more pools", 20, SECONDARY, width=176)
     return image.convert("RGB")
 
 
@@ -371,7 +417,10 @@ def run(args):
             page = PAGES[int(now.timestamp() // args.rotate) % len(PAGES)]
             cpu_after = cpu_times()
             if page == "system":
-                frame = render_system(now, cpu_percent(cpu_before, cpu_after), memory_percent(), zpools())
+                frame = render_system(now, cpu_percent(cpu_before, cpu_after), memory_percent(),
+                                      cpu_temperature(), p100_temperature())
+            elif page == "zfs":
+                frame = render_zfs(now, zpools())
             elif page == "news":
                 frame = render_news(now, headlines, news_updated if news_stale else None)
             else:
@@ -404,7 +453,10 @@ def main():
     if args.preview:
         now = datetime.now(LONDON)
         if args.page == "system":
-            frame = render_system(now, 23, 41, [("tank", "ONLINE", 62)])
+            frame = render_system(now, 23, 41, 45, 68)
+        elif args.page == "zfs":
+            frame = render_zfs(now, [("saturn", "ONLINE", 23), ("titan", "ONLINE", 32),
+                                     ("iapetus", "ONLINE", 37), ("rhea", "ONLINE", 99)])
         elif args.page == "news":
             frame = render_news(now, [
                 "Sample headline that fits on one line",

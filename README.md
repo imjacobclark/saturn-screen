@@ -1,9 +1,10 @@
 # Saturn Screen
 
-A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between three pages:
+A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between four pages:
 
 - **Clock**: time, date, and weather.
-- **System**: current CPU and memory use, plus the health and percentage free of each ZFS pool.
+- **System**: CPU and memory use, CPU package temperature, and Tesla P100 temperature.
+- **ZFS**: health, used space and free space for up to four pools.
 - **News**: the top three BBC News headlines.
 
 The design uses Inter, a blue-violet gradient, and translucent panels. [DESIGN.md](DESIGN.md) sets out the design rules, which are grounded in the [Apple Design System Catalog](https://github.com/mjmirza/apple-design-system).
@@ -28,6 +29,7 @@ Rebuild with `sudo nixos-rebuild switch --flake .#YOUR_HOST`. The service starts
 ```sh
 nix run . -- --preview clock.png
 nix run . -- --preview system.png --page system
+nix run . -- --preview zfs.png --page zfs
 nix run . -- --preview news.png --page news
 ```
 
@@ -37,6 +39,11 @@ The previews use sample data. The installed service uses live data and handles U
 
 - **CPU** is the average across all cores since the previous frame, normally one rotation interval.
 - **Memory** excludes the reclaimable part of the ZFS cache (ARC), which Linux otherwise reports as used.
+- **CPU temp** reads AMD die/control or Intel package sensors from Linux hwmon.
+- **P100 temp** reads the NVIDIA Tesla P100 temperature via the host's `nvidia-smi`, independent of GPU device order. Missing readings display a dash.
+
+## ZFS page
+
 - **ZFS pools** come from `zpool list`, using the host's own ZFS package. Bars show space used, and each pool is labelled with both used and free space. On RAID-Z, the percentage is of raw capacity, including parity. Pools that are unhealthy or nearly full are listed first.
 
 Bars turn amber at 80% used and red at 90%.

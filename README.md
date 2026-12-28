@@ -1,6 +1,12 @@
 # Saturn Screen
 
-A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. The design uses Inter, a blue-violet gradient, and a translucent weather panel.
+A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between three pages:
+
+- **Clock**: time, date, and weather.
+- **System**: current CPU and memory use, plus the health and percentage free of each ZFS pool.
+- **News**: the top three BBC News headlines.
+
+The design uses Inter, a blue-violet gradient, and translucent panels. [DESIGN.md](DESIGN.md) sets out the design rules, which are grounded in the [Apple Design System Catalog](https://github.com/mjmirza/apple-design-system).
 
 ## Install on NixOS
 
@@ -11,6 +17,7 @@ services.saturn-screen = {
   enable = true;
   brightness = 75;
   reverse = false;
+  rotateSeconds = 15; # time on each page
 };
 ```
 
@@ -19,10 +26,24 @@ Rebuild with `sudo nixos-rebuild switch --flake .#YOUR_HOST`. The service starts
 ## Preview
 
 ```sh
-nix run . -- --preview preview.png
+nix run . -- --preview clock.png
+nix run . -- --preview system.png --page system
+nix run . -- --preview news.png --page news
 ```
 
-The preview uses sample weather. The installed service uses live weather and handles UK daylight saving automatically.
+The previews use sample data. The installed service uses live data and handles UK daylight saving automatically.
+
+## System page
+
+- **CPU** is the average across all cores since the previous frame, normally one rotation interval.
+- **Memory** excludes the reclaimable part of the ZFS cache (ARC), which Linux otherwise reports as used.
+- **ZFS pools** come from `zpool list`, using the host's own ZFS package. Bars show space used, and each pool is labelled with both used and free space. On RAID-Z, the percentage is of raw capacity, including parity. Pools that are unhealthy or nearly full are listed first.
+
+Bars turn amber at 80% used and red at 90%.
+
+## News page
+
+Shows the first three stories in the [BBC News RSS feed](https://feeds.bbci.co.uk/news/rss.xml), in the BBC's own order, refreshed every 15 minutes. If the feed fails, the last headlines stay up with the time they were updated, and the service retries every minute. Headlines are BBC copyright; see the [BBC's terms for RSS feeds](https://www.bbc.co.uk/usingthebbc/terms-of-use/#15metadataandrssfeeds).
 
 ## Hardware
 

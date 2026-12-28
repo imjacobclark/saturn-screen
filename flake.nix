@@ -1,5 +1,5 @@
 {
-  description = "Saturn Screen — a USB desk clock and weather display";
+  description = "Saturn Screen — a USB desk clock, weather, system status and news display";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }: {
     nixosModules.default = import ./module.nix;

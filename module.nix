@@ -4,7 +4,7 @@ let
   package = pkgs.callPackage ./package.nix { };
 in {
   options.services.saturn-screen = {
-    enable = lib.mkEnableOption "Saturn USB clock and weather screen";
+    enable = lib.mkEnableOption "Saturn USB clock, weather, system status and news screen";
     brightness = lib.mkOption {
       type = lib.types.ints.between 0 100;
       default = 75;
@@ -14,6 +14,11 @@ in {
       type = lib.types.bool;
       default = false;
       description = "Rotate the landscape display by 180 degrees.";
+    };
+    rotateSeconds = lib.mkOption {
+      type = lib.types.ints.between 5 3600;
+      default = 15;
+      description = "Seconds to show each page (clock, system status, then news) before switching.";
     };
   };
   config = lib.mkIf cfg.enable {
@@ -27,13 +32,15 @@ in {
       SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="5722", ATTRS{serial}=="USB35INCHIPSV2", GROUP="saturn-screen", MODE="0660", SYMLINK+="saturn-screen", ENV{ID_MM_DEVICE_IGNORE}="1"
     '';
     systemd.services.saturn-screen = {
-      description = "Saturn USB clock and weather display";
+      description = "Saturn USB clock, weather, system status and news display";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
+      # Use the system's own ZFS tools so they match the loaded kernel module.
+      path = lib.optional config.boot.zfs.enabled config.boot.zfs.package;
       serviceConfig = {
         ExecStartPre = "+${pkgs.systemd}/bin/udevadm trigger --action=change --settle /dev/serial/by-id/usb-Turing_UsbMonitor_USB35INCHIPSV2-if00";
-        ExecStart = "${package}/bin/saturn-screen --device /dev/saturn-screen --brightness ${toString cfg.brightness}${lib.optionalString cfg.reverse " --reverse"}";
+        ExecStart = "${package}/bin/saturn-screen --device /dev/saturn-screen --brightness ${toString cfg.brightness} --rotate ${toString cfg.rotateSeconds}${lib.optionalString cfg.reverse " --reverse"}";
         User = "saturn-screen";
         Group = "saturn-screen";
         Restart = "always";

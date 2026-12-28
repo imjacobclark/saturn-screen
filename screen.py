@@ -15,7 +15,7 @@ from urllib.request import urlopen
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 WIDTH, HEIGHT = 480, 320
 LONDON = ZoneInfo("Europe/London")
@@ -27,9 +27,11 @@ WEATHER_URL = (
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
 PAGES = ("clock", "system", "zfs", "news")
-PRIMARY, SECONDARY = "#ffffff", "#c5d5e9"
-NORMAL, WARNING, CRITICAL = "#91c6ff", "#ffda82", "#ffbdb8"
-TRACK, HAIRLINE = "#1c2740", "#7f8db0"
+PRIMARY, SECONDARY = "#f7f9ff", "#d0dced"
+NORMAL, WARNING, CRITICAL = "#8abfff", "#ffd58a", "#ffb3ae"
+TRACK, HAIRLINE = "#192237", "#54637b"
+PANEL_RADIUS = 24
+PANEL_BOTTOM = 294
 
 
 def weather():
@@ -190,20 +192,26 @@ def background():
         for x in range(WIDTH):
             glow = math.exp(-((x - 370) ** 2 + (y - 25) ** 2) / 38000)
             blue = math.exp(-((x - 40) ** 2 + (y - 310) ** 2) / 45000)
-            pixels[x, y] = (int(13 + 46 * glow + 5 * blue),
-                            int(22 + 37 * glow + 32 * blue),
-                            int(40 + 65 * glow + 70 * blue))
+            pixels[x, y] = (int(9 + 25 * glow + 5 * blue),
+                            int(15 + 20 * glow + 24 * blue),
+                            int(28 + 43 * glow + 53 * blue))
     return image
 
 
 def canvas(*panels):
     """Return the shared background with translucent panels, and its drawing context."""
+    shadow = Image.new("RGBA", (WIDTH, HEIGHT))
+    shade = ImageDraw.Draw(shadow)
     overlay = Image.new("RGBA", (WIDTH, HEIGHT))
     draw = ImageDraw.Draw(overlay)
     for box in panels:
-        draw.rounded_rectangle(box, radius=25, fill=(255, 255, 255, 27),
-                               outline=(255, 255, 255, 65), width=1)
-    image = Image.alpha_composite(background().convert("RGBA"), overlay)
+        left, top, right, bottom = box
+        shade.rounded_rectangle((left, top + 3, right, bottom + 3), radius=PANEL_RADIUS,
+                                fill=(0, 0, 0, 65))
+        draw.rounded_rectangle(box, radius=PANEL_RADIUS, fill=(224, 235, 255, 22),
+                               outline=(224, 235, 255, 38), width=1)
+    image = Image.alpha_composite(background().convert("RGBA"), shadow.filter(ImageFilter.GaussianBlur(6)))
+    image = Image.alpha_composite(image, overlay)
     return image, ImageDraw.Draw(image)
 
 
@@ -222,9 +230,20 @@ def text(draw, position, value, size, colour=PRIMARY, weight=400, anchor="la", w
     draw.text(position, value, font=font, fill=colour, anchor=anchor)
 
 
-def header(draw, title, now):
-    text(draw, (24, 20), title, 21, SECONDARY, 500)
-    text(draw, (456, 20), now.strftime("%H:%M"), 21, SECONDARY, 500, "ra")
+def header(draw, title, now, updated=None):
+    text(draw, (24, 18), title, 25, PRIMARY, 650)
+    stamp = now.strftime("%H:%M") if updated is None else updated.strftime("Updated %H:%M")
+    text(draw, (456, 21), stamp, 19, SECONDARY, 500, "ra")
+
+
+def page_indicator(draw, page):
+    """Show carousel position through shape and brightness, without interactive controls."""
+    widths = [16 if name == page else 6 for name in PAGES]
+    left = (WIDTH - sum(widths) - 8 * (len(widths) - 1)) // 2
+    for name, width in zip(PAGES, widths):
+        draw.rounded_rectangle((left, 307, left + width, 312), radius=3,
+                               fill=PRIMARY if name == page else HAIRLINE)
+        left += width + 8
 
 
 def wrap(value, size, weight, width, limit):
@@ -247,86 +266,95 @@ def usage_colour(used):
 
 
 def gauge(draw, box, used):
+    if used is None:
+        return
     left, top, right, bottom = box
     height = bottom - top
     draw.rounded_rectangle(box, radius=height // 2, fill=TRACK)
-    if used:
-        end = left + max(height, round((right - left) * used / 100))
-        draw.rounded_rectangle((left, top, end, bottom), radius=height // 2, fill=usage_colour(used))
+    filled = round((right - left) * used / 100)
+    if filled:
+        draw.rounded_rectangle((left, top, left + filled, bottom),
+                               radius=min(height // 2, filled // 2), fill=usage_colour(used))
 
 
 def render_system(now, cpu, memory, cpu_temp, p100_temp):
-    image, draw = canvas((18, 56, 234, 173), (246, 56, 462, 173),
-                         (18, 185, 234, 302), (246, 185, 462, 302))
+    image, draw = canvas((18, 56, 462, 170), (18, 182, 462, PANEL_BOTTOM))
     header(draw, "CPU & memory", now)
+    draw.line((240, 76, 240, 150), fill=HAIRLINE)
+    draw.line((240, 202, 240, 274), fill=HAIRLINE)
 
-    for left, name, used in ((38, "CPU", cpu), (266, "Memory", memory)):
-        text(draw, (left, 72), name, 18, SECONDARY, 500)
-        text(draw, (left + 176, 126), "—" if used is None else f"{used}%", 42, weight=500, anchor="rs")
-        gauge(draw, (left, 147, left + 176, 155), used)
+    for left, name, used in ((38, "CPU", cpu), (260, "Memory", memory)):
+        text(draw, (left, 69), name, 20, SECONDARY, 550)
+        text(draw, (left, 130), "—" if used is None else f"{used}%", 45, weight=550, anchor="ls")
+        gauge(draw, (left, 146, left + 182, 154), used)
 
-    for left, name, temperature in ((38, "CPU temp", cpu_temp), (266, "P100 temp", p100_temp)):
-        text(draw, (left, 201), name, 18, SECONDARY, 500)
-        text(draw, (left + 176, 267), "—" if temperature is None else f"{temperature}°C",
-             42, weight=500, anchor="rs")
+    for left, name, temperature in ((38, "CPU temp", cpu_temp), (260, "P100 temp", p100_temp)):
+        text(draw, (left, 198), name, 20, SECONDARY, 550)
+        text(draw, (left, 265), "—" if temperature is None else f"{temperature}°C",
+             45, weight=550, anchor="ls")
+    page_indicator(draw, "system")
     return image.convert("RGB")
 
 
 def render_zfs(now, pools):
-    boxes = ((18, 56, 234, 173), (246, 56, 462, 173),
-             (18, 185, 234, 302), (246, 185, 462, 302))
-    image, draw = canvas(*(boxes[:min(4, len(pools))] if pools else ((18, 56, 462, 302),)))
+    panels = ((18, 56, 462, 169), (18, 181, 462, PANEL_BOTTOM))
+    image, draw = canvas(*(panels[:(min(4, len(pools)) + 1) // 2] if pools else ((18, 56, 462, PANEL_BOTTOM),)))
     header(draw, "ZFS pools", now)
+    page_indicator(draw, "zfs")
 
     if not pools:
         text(draw, (38, 76), "Status unavailable" if pools is None else "No pools found", 19, SECONDARY)
         return image.convert("RGB")
 
     shown = pools if len(pools) <= 4 else pools[:3]
-    for (left, top, right, bottom), pool in zip(boxes, shown):
+    for row, pool in enumerate(shown):
+        top = 56 + (row // 2) * 125 + (row % 2) * 56
+        if row % 2:
+            draw.line((38, top, 442, top), fill=HAIRLINE)
         name, health, free = pool
         colour = SECONDARY if health == "ONLINE" else WARNING if health == "DEGRADED" else CRITICAL
         used = None if free is None else 100 - free
-        text(draw, (left + 20, top + 16), name, 21, weight=650, width=176)
-        text(draw, (left + 20, top + 43), health.capitalize(), 18, colour, 500, width=176)
-        text(draw, (right - 20, top + 78), "—" if free is None else f"{free}% free", 23,
-             weight=500, anchor="rs", width=176)
-        text(draw, (left + 20, bottom - 38), "— used" if used is None else f"{used}% used", 18, SECONDARY)
-        gauge(draw, (left + 20, bottom - 14, right - 20, bottom - 6), used)
+        text(draw, (38, top + 3), name, 21, weight=650, width=184)
+        text(draw, (38, top + 30), health.capitalize(), 18, colour, 550, width=184)
+        text(draw, (442, top + 27), "—" if free is None else f"{free}% free", 25,
+             weight=550, anchor="rs", width=184)
+        text(draw, (254, top + 31), "— used" if used is None else f"{used}% used", 18, SECONDARY)
+        gauge(draw, (353, top + 42, 442, top + 48), used)
     if len(pools) > 4:
-        text(draw, (266, 230), f"+{len(pools) - 3} more pools", 20, SECONDARY, width=176)
+        draw.line((38, 237, 442, 237), fill=HAIRLINE)
+        text(draw, (38, 257), f"+{len(pools) - 3} more pools", 20, SECONDARY)
     return image.convert("RGB")
 
 
 def render_news(now, headlines=None, updated=None):
     """Draw the headlines. Pass `updated`, when they were fetched, only if they are out of date."""
-    image, draw = canvas((18, 56, 462, 302))
-    header(draw, "BBC News", now)
+    image, draw = canvas((18, 56, 462, PANEL_BOTTOM))
+    header(draw, "BBC News", now, updated)
+    page_indicator(draw, "news")
     if not headlines:
         text(draw, (38, 76), "Headlines unavailable", 19, SECONDARY)
         return image.convert("RGB")
-    if updated:
-        text(draw, (136, 23), updated.strftime("Last updated %H:%M"), 18, SECONDARY)
     for row, headline in enumerate(headlines):
-        top = 56 + row * 82
+        top = 56 + row * 79
         if row:
             draw.line((38, top, 442, top), fill=HAIRLINE)
-        lines = wrap(headline, 19, 550, 404, 3)
+        lines = wrap(headline, 20, 550, 404, 3)
         for index, line in enumerate(lines):
-            middle = top + 41 + round((index - (len(lines) - 1) / 2) * 24)
-            text(draw, (38, middle), line, 19, weight=550, anchor="lm", width=404)
+            middle = top + 40 + round((index - (len(lines) - 1) / 2) * 24)
+            text(draw, (38, middle), line, 20, weight=550, anchor="lm", width=404)
     return image.convert("RGB")
 
 
 def render_clock(now, forecast=None, updated=None):
     """Draw the clock. Pass `updated`, when the weather was fetched, only if it is out of date."""
-    image, draw = canvas((18, 174, 462, 302))
+    image, draw = canvas((18, 174, 462, PANEL_BOTTOM))
+    page_indicator(draw, "clock")
 
     def label(position, value, size, colour=PRIMARY, weight=400, anchor="la"):
         text(draw, position, value, size, colour, weight, anchor)
 
-    label((24, 20), now.strftime("%A, %d %B").replace(" 0", " "), 21, SECONDARY, 500)
-    label((240, 104), now.strftime("%H:%M"), 104, weight=500, anchor="mm")
+    label((24, 18), now.strftime("%A, %d %B").replace(" 0", " "), 22, SECONDARY, 550)
+    label((240, 105), now.strftime("%H:%M"), 112, weight=550, anchor="mm")
     label((38, 188), "Worsley", 26, weight=650)
     label((38, 217), "Manchester", 18, SECONDARY)
     if forecast is None:
@@ -336,9 +364,9 @@ def render_clock(now, forecast=None, updated=None):
         temp, code, day, high, low = forecast
         label((442, 187), f"{temp}°", 56, weight=450, anchor="ra")
         label((38, 244), condition(code), 20, weight=550)
-        label((442, 264), f"H {high}°   L {low}°", 18, SECONDARY, anchor="ra")
+        label((442, 258), f"H {high}°   L {low}°", 18, SECONDARY, anchor="ra")
         if updated:
-            label((38, 272), updated.strftime("Last updated %H:%M"), 18, SECONDARY)
+            label((38, 268), updated.strftime("Updated %H:%M"), 18, SECONDARY)
         # A compact, original weather glyph.
         if code == 0:
             draw.ellipse((222, 218, 251, 247), fill="#ffda82" if day else "#e2ebff")

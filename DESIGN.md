@@ -16,22 +16,24 @@ We apply the principles only. This is not an Apple platform, so do not add San F
 
 | Principle | On this display |
 |---|---|
-| Clarity | Readable at a glance from across a desk. One large figure per panel. Text is never smaller than 18 px. |
-| Deference | Show the value and little else. No decoration that carries no information. |
-| Depth | One translucent panel layer over the gradient. Never stack panels. |
+| Clarity | Readable at a glance from across a desk. One dominant figure per metric or pool, with its label and context. Text is never smaller than 18 px. |
+| Deference | Show the value and its context. Group related readings on one surface, and separate rows with a quiet hairline. |
+| Depth | One low-opacity satin surface over the restrained midnight gradient, with a soft shadow and subtle edge. Never stack panels. |
 | Hierarchy | Size and position rank information before colour does. |
 | Harmony | Every page shares the same margins, panel shape, and gradient. |
 | Consistency | Reuse `canvas`, `header`, `text`, and `gauge` in [screen.py](screen.py). |
 
 ## Rules
 
-- **Canvas:** 480 × 320. Panels sit 18 px from the edges, 12 px apart, with a 25 px corner radius and 20 px side padding.
+- **Canvas:** 480 × 320. Panels sit 18 px from the edges, 12 px apart, with a 24 px corner radius and 20 px side padding. The content ends at y=294 to leave room for the carousel indicator.
+- **Type:** use the page title at 25 px and weight 650, supporting labels at 18–22 px, and prominent numeric readings at 45 px. Align related readings to a shared baseline and keep the clock as the largest value.
 - **Colours:** use the named constants in [screen.py](screen.py), chosen by meaning, not appearance. White is for values and names; `SECONDARY` is for supporting text.
 - **Contrast:** at least 4.5:1 for all text, measured against the brightest part of the panel behind it.
-- **Gauges:** always fill with the amount used. Blue is normal, amber starts at 80%, red at 90%. If the main figure is the amount free, label the amount used as well, so the bar and the figure never seem to disagree.
+- **Gauges:** fill in proportion to the amount used, including small values. Blue is normal, amber starts at 80%, red at 90%. When the main figure is the amount free, label the amount used beside the bar. Hide the gauge when the measurement is unavailable.
 - **Status:** never rely on colour alone. Pool health is always written as a word.
 - **Missing data:** show a dash or say it is unavailable. Never show zero in its place. If old data stays up, say when it was last updated.
 - **Lists:** at most three items in one panel, split by a hairline. Wrap text before shortening it.
+- **Carousel:** a compact set of four marks indicates the current page. The active mark changes both shape and brightness, so position remains legible without depending on colour.
 - **Third-party content:** credit the source by name in plain text. Do not use its logo.
 - **Motion:** none. The panel redraws slowly, so pages switch with a single full frame.
 
@@ -41,6 +43,6 @@ The catalogue covers interactive apps on Apple platforms. These parts are left o
 
 - **Light appearance:** dark only. The display is always on, often in a dim room, and has no system appearance setting to follow.
 - **Dynamic Type, VoiceOver, and Reduce Motion:** the output is a fixed image on a USB panel, with no settings or assistive technology to respond to. The minimum text size, contrast rule, and lack of animation serve the same needs.
-- **Liquid Glass:** panels are plain translucency. The idea is borrowed; the material is Apple's.
+- **Materials:** the display uses its own static translucent surfaces and shadows, with contrast checked against the rendered background.
 - **SF Symbols and San Francisco:** not licensed for this use. Inter and drawn glyphs replace them.
 - **Controls, navigation, and inputs:** the display has none.

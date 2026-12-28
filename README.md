@@ -1,10 +1,14 @@
 # Saturn Screen
 
-A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between four pages:
+A 480 × 320 landscape desk display with a London-local 24-hour clock and live weather for Worsley, Manchester. It rotates between eight pages:
 
 - **Clock**: time, date, and weather.
 - **System**: CPU and memory use, CPU package temperature, and Tesla P100 temperature.
 - **ZFS**: health, used space and free space for up to four pools.
+- **Voxloom**: queue totals, active titles, current workflow stage, and reported generation progress and device.
+- **GPU & inference**: GPU utilisation, VRAM, temperatures, and loaded Ollama models.
+- **Backups & scrubs**: replication service state, last confirmed success, and ZFS scrub progress.
+- **Service health**: systemd service state and recent errors.
 - **News**: the top three BBC News headlines.
 
 The design uses Inter, a blue-violet gradient, and translucent panels. [DESIGN.md](DESIGN.md) sets out the design rules, which are grounded in the [Apple Design System Catalog](https://github.com/mjmirza/apple-design-system).
@@ -31,6 +35,10 @@ nix run . -- --preview clock.png
 nix run . -- --preview system.png --page system
 nix run . -- --preview zfs.png --page zfs
 nix run . -- --preview news.png --page news
+nix run . -- --preview voxloom.png --page voxloom
+nix run . -- --preview gpu.png --page gpu
+nix run . -- --preview backups.png --page backups
+nix run . -- --preview services.png --page services
 ```
 
 The previews use sample data. The installed service uses live data and handles UK daylight saving automatically.
@@ -47,6 +55,12 @@ The previews use sample data. The installed service uses live data and handles U
 - **ZFS pools** come from `zpool list`, using the host's own ZFS package. Bars show space used, and each pool is labelled with both used and free space. On RAID-Z, the percentage is of raw capacity, including parity. Pools that are unhealthy or nearly full are listed first.
 
 Bars turn amber at 80% used and red at 90%.
+
+## Monitoring pages
+
+The Voxloom and Ollama URLs default to their local API endpoints. Set `services.saturn-screen.voxloomUrl` and `ollamaUrl` to override them. Voxloom reports workflow stages until its generator reports finer progress. The GPU page reads both GPU telemetry and Ollama's running-model API.
+
+Set `services.saturn-screen.monitoredServices` to display up to six named systemd units. Errors logged in the last 24 hours are shown alongside the current state. Set `services.saturn-screen.backups` to display up to three named backup units. Each backup service records a successful run in `/var/lib/<unit-name>/last-success`; absent markers are shown as unknown. ZFS scan data comes from `zpool status`.
 
 ## News page
 

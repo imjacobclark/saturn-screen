@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import struct
 import subprocess
 import time
@@ -26,7 +27,7 @@ WEATHER_URL = (
     "&timezone=Europe%2FLondon&forecast_days=1"
 )
 NEWS_URL = "https://feeds.bbci.co.uk/news/rss.xml"
-PAGES = ("clock", "system", "zfs", "news")
+PAGES = ("clock", "system", "zfs", "voxloom", "gpu", "backups", "services", "news")
 PRIMARY, SECONDARY = "#f7f9ff", "#d0dced"
 NORMAL, WARNING, CRITICAL = "#8abfff", "#ffd58a", "#ffb3ae"
 TRACK, HAIRLINE = "#192237", "#54637b"
@@ -62,7 +63,7 @@ def attempt(name, fetch):
     """Return the fetched data, or None if the source is unavailable or malformed."""
     try:
         return fetch()
-    except (OSError, HTTPException, ElementTree.ParseError,
+    except (OSError, HTTPException, ElementTree.ParseError, subprocess.SubprocessError,
             ValueError, KeyError, TypeError, IndexError) as error:
         logging.warning("%s update failed: %s", name, error)
         return None
@@ -184,6 +185,96 @@ def zpools():
         return None
 
 
+def local_json(base, path):
+    with urlopen(base.rstrip("/") + path, timeout=3) as response:
+        return json.load(response)
+
+
+def voxloom_status(base):
+    jobs = []
+    while True:
+        page = local_json(base, f"/jobs?limit=500&offset={len(jobs)}")
+        jobs.extend(page)
+        if len(page) < 500:
+            break
+    counts = {state: sum(job["state"] == state for job in jobs)
+              for state in ("queued", "completed", "failed")}
+    active = [job for job in jobs if job["state"] in ("extracting", "generating", "validating", "publishing")]
+    for job in active[:2]:
+        book = local_json(base, "/books/" + job["book_id"])
+        job["title"] = book["title"]
+    return counts, active
+
+
+def run_command(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=5, check=True).stdout
+
+
+def gpu_status(ollama_url):
+    output = run_command("nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                         "--format=csv,noheader,nounits")
+    gpus = []
+    for line in output.splitlines():
+        name, load, used, total, temp = (value.strip() for value in line.split(","))
+        values = [int(value) if value.isdigit() else None for value in (load, used, total, temp)]
+        gpus.append((name, *values))
+    models = attempt("Ollama models", lambda: local_json(ollama_url, "/api/ps")["models"])
+    return gpus, models
+
+
+def unit_status(units):
+    if not units:
+        return {}
+    output = run_command("systemctl", "show", "--property=Id,LoadState,ActiveState,Result,ExecMainStatus", *units)
+    return {item["Id"]: item for block in output.strip().split("\n\n")
+            if (item := dict(line.split("=", 1) for line in block.splitlines() if "=" in line)).get("Id")}
+
+
+def service_status(services):
+    units = unit_status(services.values())
+    if not services:
+        return units
+    errors = attempt("Service errors", lambda: run_command("journalctl", "--since=-24h", "--priority=err", "--output=json", "--no-pager", "--lines=100", *(f"--unit={unit}" for unit in services.values())))
+    if errors:
+        for line in errors.splitlines():
+            entry = json.loads(line)
+            unit = entry.get("_SYSTEMD_UNIT") or entry.get("UNIT")
+            if unit in units and "__REALTIME_TIMESTAMP" in entry:
+                units[unit]["LastError"] = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1e6, LONDON).strftime("%H:%M")
+    return units
+
+
+def scrub_status():
+    pools = []
+    for block in run_command("zpool", "status").split("  pool: ")[1:]:
+        name = block.splitlines()[0].strip()
+        scan = next((line.strip()[6:] for line in block.splitlines() if line.strip().startswith("scan: ")), "")
+        if "scrub in progress" in scan:
+            percent = re.search(r"([\d.]+)% done", block)
+            pools.append((name, f"Scrubbing {percent[1]}%" if percent else "Scrubbing", True))
+        elif "scrub repaired" in scan:
+            date = re.search(r" on (.+)$", scan)
+            errors = re.search(r"with (\d+) errors", scan)
+            label = datetime.strptime(date[1], "%a %b %d %H:%M:%S %Y").strftime("%d %b") if date else "Complete"
+            pools.append((name, f"{label} · {errors[1]} errors" if errors else label, False))
+    return sorted(pools, key=lambda pool: not pool[2])
+
+
+def backup_status(backups):
+    units = unit_status(backups.values())
+    rows = []
+    for label, unit in backups.items():
+        info = units.get(unit, {})
+        state = info.get("ActiveState", "unknown")
+        marker = Path("/var/lib") / unit.removesuffix(".service") / "last-success"
+        try:
+            last = datetime.fromtimestamp(marker.stat().st_mtime, LONDON)
+        except OSError:
+            last = None
+        rows.append((label, state, last))
+    return rows, attempt("ZFS scrub", scrub_status)
+
+
 @lru_cache(maxsize=1)
 def background():
     image = Image.new("RGB", (WIDTH, HEIGHT))
@@ -265,7 +356,7 @@ def usage_colour(used):
     return CRITICAL if used >= 90 else WARNING if used >= 80 else NORMAL
 
 
-def gauge(draw, box, used):
+def gauge(draw, box, used, colour=None):
     if used is None:
         return
     left, top, right, bottom = box
@@ -274,7 +365,7 @@ def gauge(draw, box, used):
     filled = round((right - left) * used / 100)
     if filled:
         draw.rounded_rectangle((left, top, left + filled, bottom),
-                               radius=min(height // 2, filled // 2), fill=usage_colour(used))
+                               radius=min(height // 2, filled // 2), fill=colour or usage_colour(used))
 
 
 def render_system(now, cpu, memory, cpu_temp, p100_temp):
@@ -345,6 +436,117 @@ def render_news(now, headlines=None, updated=None):
     return image.convert("RGB")
 
 
+def render_voxloom(now, status):
+    image, draw = canvas((18, 56, 462, 122), (18, 134, 462, PANEL_BOTTOM))
+    header(draw, "Voxloom", now)
+    page_indicator(draw, "voxloom")
+    if status is None:
+        text(draw, (38, 76), "Queue unavailable", 20, SECONDARY)
+        return image.convert("RGB")
+    counts, active = status
+    for x, state in zip((38, 187, 336), ("queued", "completed", "failed")):
+        text(draw, (x, 64), state.capitalize(), 18, SECONDARY)
+        text(draw, (x, 87), str(counts[state]), 26, CRITICAL if state == "failed" and counts[state] else PRIMARY, 600)
+    if not active:
+        text(draw, (38, 153), "No active generation", 21, SECONDARY)
+    for index, job in enumerate(active[:2]):
+        y = 140 + index * 77
+        if index:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        kind = job["kind"].replace("_", " ").capitalize()
+        text(draw, (38, y + 5), job.get("title", "Book"), 20, PRIMARY, 650, width=404)
+        text(draw, (38, y + 31), f"{kind} · {job['state'].capitalize()}", 18, SECONDARY, width=404)
+        progress = job.get("generation_progress") or f"{len(job['completed_stages'])}/4 stages complete"
+        device = job.get("generation_device") or "Device pending"
+        text(draw, (38, y + 52), progress, 18, NORMAL, width=190)
+        text(draw, (442, y + 52), device, 18, SECONDARY, anchor="ra", width=200)
+    return image.convert("RGB")
+
+
+def render_gpu(now, status):
+    image, draw = canvas((18, 56, 462, 218), (18, 230, 462, PANEL_BOTTOM))
+    header(draw, "GPU & inference", now)
+    page_indicator(draw, "gpu")
+    if status is None:
+        text(draw, (38, 76), "GPU telemetry unavailable", 19, SECONDARY)
+        return image.convert("RGB")
+    gpus, models = status
+    for i, (name, load, used, total, temp) in enumerate(gpus[:2]):
+        y = 60 + i * 79
+        if i:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        text(draw, (38, y + 5), name, 20, PRIMARY, 650, width=300)
+        text(draw, (442, y + 5), "—" if temp is None else f"{temp}°C", 20, PRIMARY, 550, "ra")
+        text(draw, (38, y + 31), "GPU —" if load is None else f"GPU {load}%", 18, SECONDARY)
+        memory = None if used is None or not total else min(100, round(100 * used / total))
+        text(draw, (254, y + 31), "VRAM —" if memory is None else f"{used/1024:.1f}/{total/1024:.1f} GB", 18, SECONDARY)
+        gauge(draw, (38, y + 56, 220, y + 64), load, NORMAL)
+        gauge(draw, (254, y + 56, 442, y + 64), memory)
+    text(draw, (38, 236), "Ollama models" if not models else f"Ollama models · {len(models)} loaded", 18, SECONDARY)
+    if models:
+        model = models[int(now.timestamp() // 120) % len(models)]
+        size, vram = model.get("size"), model.get("size_vram")
+        placement = f"{round(100 * vram / size)}% GPU" if size and vram is not None else ""
+        text(draw, (38, 259), model["name"], 19, PRIMARY, 550, width=280 if placement else 404)
+        text(draw, (442, 259), placement, 18, SECONDARY, anchor="ra", width=120)
+    else:
+        text(draw, (38, 259), "Unavailable" if models is None else "None loaded", 19, PRIMARY, 550)
+    return image.convert("RGB")
+
+
+def render_backups(now, status):
+    image, draw = canvas((18, 56, 462, 207), (18, 219, 462, PANEL_BOTTOM))
+    header(draw, "Backups & scrubs", now)
+    page_indicator(draw, "backups")
+    if status is None:
+        text(draw, (38, 76), "Backup status unavailable", 19, SECONDARY)
+        return image.convert("RGB")
+    rows, scrubs = status
+    for i, (label, state, last) in enumerate(rows[:3]):
+        y = 60 + i * 48
+        if i:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        text(draw, (38, y + 2), label, 18, PRIMARY, 550, width=215)
+        timestamp = last.strftime("Last %d %b %H:%M") if last else "No recorded success"
+        detail = "Running" if state in ("active", "activating") else "Idle" if state == "inactive" else state.capitalize()
+        text(draw, (38, y + 24), detail, 18, CRITICAL if state == "failed" else NORMAL if state in ("active", "activating") else SECONDARY)
+        text(draw, (442, y + 14), timestamp, 18, SECONDARY, anchor="ra", width=190)
+    text(draw, (38, 227), "ZFS scrub", 18, SECONDARY)
+    if scrubs:
+        name, detail, running = scrubs[int(now.timestamp() // 120) % len(scrubs)] if not any(row[2] for row in scrubs) else scrubs[0]
+        text(draw, (38, 253), name, 20, PRIMARY, 600, width=140)
+        text(draw, (442, 253), detail, 18, NORMAL if running else SECONDARY, anchor="ra", width=250)
+    else:
+        text(draw, (38, 253), "No scrub details", 18, SECONDARY)
+    return image.convert("RGB")
+
+
+def render_services(now, services, units):
+    image, draw = canvas((18, 56, 462, 169), (18, 181, 462, PANEL_BOTTOM))
+    header(draw, "Service health", now)
+    page_indicator(draw, "services")
+    for i, (label, unit) in enumerate(services.items()):
+        y = 59 + (i // 3) * 125 + (i % 3) * 37
+        if i % 3:
+            draw.line((38, y, 442, y), fill=HAIRLINE)
+        info = (units or {}).get(unit, {})
+        state = info.get("ActiveState", "unknown")
+        result = info.get("Result", "")
+        detail = "Running" if state == "active" else state.capitalize()
+        if state == "failed" and result and result != "success":
+            detail = f"{result} · {info.get('ExecMainStatus', '—')}"
+        elif info.get("LastError"):
+            detail += f" · error {info['LastError']}"
+        colour = NORMAL if state == "active" else CRITICAL if state == "failed" else WARNING
+        if state == "active" and info.get("LastError"):
+            colour = WARNING
+        text(draw, (38, y + 7), label, 19, PRIMARY, 550, width=190)
+        text(draw, (442, y + 7), detail, 18, colour, anchor="ra", width=210)
+    if not services:
+        text(draw, (38, 76), "No services configured", 19, SECONDARY)
+    return image.convert("RGB")
+
+
 def render_clock(now, forecast=None, updated=None):
     """Draw the clock. Pass `updated`, when the weather was fetched, only if it is out of date."""
     image, draw = canvas((18, 174, 462, PANEL_BOTTOM))
@@ -411,6 +613,10 @@ def run(args):
     next_news = 0
     news_stale = False
     cpu_before = cpu_times()
+    services = json.loads(os.environ.get("SATURN_SERVICES", "{}"))
+    backups = json.loads(os.environ.get("SATURN_BACKUPS", "{}"))
+    voxloom_url = os.environ.get("SATURN_VOXLOOM_URL", "http://127.0.0.1:8788/api/v1")
+    ollama_url = os.environ.get("SATURN_OLLAMA_URL", "http://127.0.0.1:11434")
     with serial.Serial(args.device, 115200, timeout=2, write_timeout=10,
                        rtscts=True, exclusive=True) as port:
         time.sleep(1)
@@ -451,6 +657,14 @@ def run(args):
                 frame = render_zfs(now, zpools())
             elif page == "news":
                 frame = render_news(now, headlines, news_updated if news_stale else None)
+            elif page == "voxloom":
+                frame = render_voxloom(now, attempt("Voxloom", lambda: voxloom_status(voxloom_url)))
+            elif page == "gpu":
+                frame = render_gpu(now, attempt("GPU", lambda: gpu_status(ollama_url)))
+            elif page == "backups":
+                frame = render_backups(now, attempt("Backups", lambda: backup_status(backups)))
+            elif page == "services":
+                frame = render_services(now, services, attempt("Services", lambda: service_status(services)))
             else:
                 frame = render_clock(now, forecast, weather_updated if stale else None)
             # CPU load is averaged from the previous frame to this one.
@@ -490,6 +704,20 @@ def main():
                 "Sample headline that fits on one line",
                 "A longer sample headline that needs a second line to fit on the display",
                 "A sample headline as long as the longest ones in the feed, which runs on to a third line of text"])
+        elif args.page == "voxloom":
+            frame = render_voxloom(now, ({"queued": 31, "completed": 7, "failed": 3}, [
+                {"title": "Theorem Proving in Lean 4", "kind": "audiobook", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "45% 450/1000", "generation_device": "Tesla P100"},
+                {"title": "Inside the Transformer", "kind": "podcast", "state": "generating", "completed_stages": ["extracting"], "generation_progress": "Episode 1 of 1", "generation_device": "Auto (Notebook)"}]))
+        elif args.page == "gpu":
+            frame = render_gpu(now, ([("Tesla P100-PCIE-16GB", 64, 11200, 16384, 68), ("Quadro P620", 32, 1200, 2048, 51)], [{"name": "qwen4:35b"}]))
+        elif args.page == "backups":
+            frame = render_backups(now, ([("Saturn → Titan", "inactive", now), ("Titan → Iapetus", "activating", now), ("Rhea → Hyperion", "failed", now)], [("iapetus", "Scrubbing 64.2%", True)]))
+        elif args.page == "services":
+            services = {name: name for name in ("Caddy", "BookOrbit", "Voxloom", "Open Notebook", "Audiobookshelf", "Ollama")}
+            units = {name: {"ActiveState": "active"} for name in services}
+            units["Voxloom"]["LastError"] = "12:43"
+            units["Ollama"] = {"ActiveState": "failed", "Result": "exit-code", "ExecMainStatus": "1"}
+            frame = render_services(now, services, units)
         else:
             frame = render_clock(now, (8, 2, True, 10, 4))
         frame.save(args.preview)

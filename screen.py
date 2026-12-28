@@ -8,11 +8,13 @@ import re
 import struct
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import lru_cache
 from http.client import HTTPException
 from pathlib import Path
 from urllib.request import urlopen
+from urllib.error import HTTPError
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
@@ -230,7 +232,17 @@ def unit_status(units):
             if (item := dict(line.split("=", 1) for line in block.splitlines() if "=" in line)).get("Id")}
 
 
-def service_status(services):
+def http_health(url):
+    try:
+        with urlopen(url, timeout=3) as response:
+            return "Healthy" if 200 <= response.status < 300 else f"HTTP {response.status}"
+    except HTTPError as error:
+        return f"HTTP {error.code}"
+    except (OSError, HTTPException):
+        return "Unreachable"
+
+
+def service_status(services, health_urls):
     units = unit_status(services.values())
     if not services:
         return units
@@ -241,6 +253,11 @@ def service_status(services):
             unit = entry.get("_SYSTEMD_UNIT") or entry.get("UNIT")
             if unit in units and "__REALTIME_TIMESTAMP" in entry:
                 units[unit]["LastError"] = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1e6, LONDON).strftime("%H:%M")
+    probes = [(services[label], url) for label, url in health_urls.items()
+              if label in services and services[label] in units]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for (unit, _), health in zip(probes, pool.map(http_health, (url for _, url in probes))):
+            units[unit]["HTTPHealth"] = health
     return units
 
 
@@ -532,14 +549,17 @@ def render_services(now, services, units):
         info = (units or {}).get(unit, {})
         state = info.get("ActiveState", "unknown")
         result = info.get("Result", "")
-        detail = "Running" if state == "active" else state.capitalize()
+        health = info.get("HTTPHealth")
+        detail = (health or "Running") if state == "active" else state.capitalize()
         if state == "failed" and result and result != "success":
             detail = f"{result} · {info.get('ExecMainStatus', '—')}"
-        elif info.get("LastError"):
+        elif info.get("LastError") and health in (None, "Healthy"):
             detail += f" · error {info['LastError']}"
         colour = NORMAL if state == "active" else CRITICAL if state == "failed" else WARNING
         if state == "active" and info.get("LastError"):
             colour = WARNING
+        if state == "active" and health not in (None, "Healthy"):
+            colour = CRITICAL
         text(draw, (38, y + 7), label, 19, PRIMARY, 550, width=190)
         text(draw, (442, y + 7), detail, 18, colour, anchor="ra", width=210)
     if not services:
@@ -614,6 +634,7 @@ def run(args):
     news_stale = False
     cpu_before = cpu_times()
     services = json.loads(os.environ.get("SATURN_SERVICES", "{}"))
+    health_urls = json.loads(os.environ.get("SATURN_HEALTH_URLS", "{}"))
     backups = json.loads(os.environ.get("SATURN_BACKUPS", "{}"))
     voxloom_url = os.environ.get("SATURN_VOXLOOM_URL", "http://127.0.0.1:8788/api/v1")
     ollama_url = os.environ.get("SATURN_OLLAMA_URL", "http://127.0.0.1:11434")
@@ -664,7 +685,7 @@ def run(args):
             elif page == "backups":
                 frame = render_backups(now, attempt("Backups", lambda: backup_status(backups)))
             elif page == "services":
-                frame = render_services(now, services, attempt("Services", lambda: service_status(services)))
+                frame = render_services(now, services, attempt("Services", lambda: service_status(services, health_urls)))
             else:
                 frame = render_clock(now, forecast, weather_updated if stale else None)
             # CPU load is averaged from the previous frame to this one.
@@ -714,7 +735,7 @@ def main():
             frame = render_backups(now, ([("Saturn → Titan", "inactive", now), ("Titan → Iapetus", "activating", now), ("Rhea → Hyperion", "failed", now)], [("iapetus", "Scrubbing 64.2%", True)]))
         elif args.page == "services":
             services = {name: name for name in ("Caddy", "BookOrbit", "Voxloom", "Open Notebook", "Audiobookshelf", "Ollama")}
-            units = {name: {"ActiveState": "active"} for name in services}
+            units = {name: {"ActiveState": "active", "HTTPHealth": "Healthy"} for name in services}
             units["Voxloom"]["LastError"] = "12:43"
             units["Ollama"] = {"ActiveState": "failed", "Result": "exit-code", "ExecMainStatus": "1"}
             frame = render_services(now, services, units)

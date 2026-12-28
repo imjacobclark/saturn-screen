@@ -60,7 +60,7 @@ Bars turn amber at 80% used and red at 90%.
 
 The Voxloom and Ollama URLs default to their local API endpoints. Set `services.saturn-screen.voxloomUrl` and `ollamaUrl` to override them. Voxloom reports workflow stages until its generator reports finer progress. The GPU page reads both GPU telemetry and Ollama's running-model API.
 
-Set `services.saturn-screen.monitoredServices` to display up to six named systemd units. Errors logged in the last 24 hours are shown alongside the current state. Set `services.saturn-screen.backups` to display up to three named backup units. Each backup service records a successful run in `/var/lib/<unit-name>/last-success`; absent markers are shown as unknown. ZFS scan data comes from `zpool status`.
+Set `services.saturn-screen.monitoredServices` to display up to six named systemd units, with optional `healthUrls` keyed by the same display names for HTTP health probes. Errors logged in the last 24 hours are shown alongside the current state. Set `services.saturn-screen.backups` to display up to three named backup units. Each backup service records a successful run in `/var/lib/<unit-name>/last-success`; absent markers are shown as unknown. ZFS scan data comes from `zpool status`.
 
 ## News page
 

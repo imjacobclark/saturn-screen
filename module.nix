@@ -35,6 +35,11 @@ in {
       default = { };
       description = "Display names and systemd service units to monitor (up to six).";
     };
+    healthUrls = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "HTTP health endpoints keyed by monitored service display name.";
+    };
     backups = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -63,6 +68,7 @@ in {
         SATURN_VOXLOOM_URL = cfg.voxloomUrl;
         SATURN_OLLAMA_URL = cfg.ollamaUrl;
         SATURN_SERVICES = builtins.toJSON cfg.monitoredServices;
+        SATURN_HEALTH_URLS = builtins.toJSON cfg.healthUrls;
         SATURN_BACKUPS = builtins.toJSON cfg.backups;
       };
       serviceConfig = {
